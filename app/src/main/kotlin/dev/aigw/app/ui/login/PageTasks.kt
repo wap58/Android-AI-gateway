@@ -25,7 +25,12 @@ object PageTasks {
         return PageRunner.run(
             context,
             PageRunner.Spec(
-                pageUrl = "https://xiaohuanxiong.com/work/home",
+                // ★ 必须是「资源/额度」页，不是首页。
+                //   首页（/work/home）只有在弹窗自己出现时才有「领取积分」按钮；
+                //   在 WebView 里那个弹窗不会自动弹（诊断日志里 cands 全是
+                //   「去邀请 / 快速 / 通用 / 数据分析」这类功能入口，没有签到按钮）。
+                //   资源页 /work/settings/resource 会直接渲染额度卡片与签到入口。
+                pageUrl = "https://xiaohuanxiong.com/work/settings/resource?returnTo=%2Fhome%3Flang%3Dzh",
                 // 手机 UA 是关键：桌面 UA 会让阿里云把验证类型判成 SLIDING（必须拖滑块），
                 // 手机 UA 走无痕验证自动通过。2026-12-10 实测。
                 userAgent = "Mozilla/5.0 (Linux; Android 16; MEIZU 21 Pro) AppleWebKit/537.36 " +
@@ -34,7 +39,8 @@ object PageTasks {
                 cookies = "xhx_token=$token",
                 script = raccoonScript(token),
                 tag = "Raccoon",
-                timeoutSeconds = 25,
+                // SDK 要现下载（o.alicdn.com）+ 验证，助手留 30 秒，这里给 40
+                timeoutSeconds = 40,
             ),
         )
     }
@@ -92,32 +98,56 @@ object PageTasks {
     })
     .catch(function(e){ done(false, 'prepare 网络错误：' + e, 0); });
 
-  // ② 初始化阿里云验证码（无痕模式，手机 UA 下自动通过）
+  // ② 初始化阿里云验证码并领取
+  //
+  // ★★ 照抄 com.codearts.xhx（小浣熊助手）的做法 —— 它实测能过。
+  //
+  //   关键差异（我前几版都错了）：
+  //    1. **自己注入 SDK 脚本**，不等页面懒加载。
+  //       页面的 AliyunCaptcha.js 只有用户点「领取积分」才会加载；
+  //       WebView 里没人点，等多久都不会出现（日志：等 5 秒仍超时）。
+  //    2. 隐藏按钮设 tabIndex 并 focus()。
+  //       无痕验证要求目标元素真实可聚焦，否则判为异常环境。
+  //    3. captchaVerifyCallback 里同步 return {captchaResult:true, bizResult:true}。
   function step2(claimToken) {
     var got = null;
-    var box = document.createElement('div');
-    box.id = '__tyd_cap';
-    box.style.cssText = 'position:fixed;left:-9999px;top:0;width:360px;height:40px;';
-    document.body.appendChild(box);
-    var btn = document.createElement('button');
-    btn.id = '__tyd_cap_btn';
-    btn.style.cssText = 'position:fixed;left:-9999px;top:0;';
-    document.body.appendChild(btn);
+    // ★ 诊断：阿里云无痕验证要求页面处于"可见"状态。
+    //   悬浮窗 alpha=0.01 时这里很可能是 hidden，导致回调永不触发。
+    log('vis=' + document.visibilityState
+        + ' hidden=' + document.hidden
+        + ' w=' + window.innerWidth + ' h=' + window.innerHeight);
+
+    // 容器与按钮都用助手那套 id（它的 SDK 配置里引用这两个选择器）
+    var d = document.createElement('div');
+    d.id = 'captcha-element';
+    d.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:40px;z-index:2147483000;';
+    document.body.appendChild(d);
+
+    var b = document.createElement('button');
+    b.id = 'sendCodeButton';
+    // ★ 必须有足够的可点击面积且真的能被点中：
+    //   助手用默认按钮（文字 'v'，实际只有十几像素宽），在复杂页面里
+    //   容易点到别处或被遮挡，导致 captchaVerifyCallback 永不触发
+    //   （实测：SDK 初始化成功、focus 成功，但 20 秒回调一次都没来）。
+    b.style.cssText = 'position:fixed;left:0;top:0;width:120px;height:44px;'
+      + 'z-index:2147483647;opacity:0.01;cursor:pointer;';
+    b.textContent = 'v';
+    document.body.appendChild(b);
 
     function submit(param) {
       var body = JSON.stringify({claim_token: claimToken, captcha_param: param});
+      log('captcha_param len=' + String(param || '').length);
       fetch(BASE + '/daily-claim', {method:'POST', headers:H, body:body, credentials:'include'})
         .then(function(r){ return r.text(); })
         .then(function(t){
           var j = null; try { j = JSON.parse(t); } catch(e) {}
           log('claim: ' + t.slice(0, 200));
-          var d = j && j.data;
-          if (d && d.status === 'claimed') {
-            done(true, '领取成功', d.granted_points || 0);
-          } else if (j && j.biz_code === 'POINTS_DAILY_CLAIM_ALREADY_CLAIMED') {
+          var dd = j && j.data;
+          if (dd && dd.status === 'claimed') {
+            done(true, '领取成功', dd.granted_points || 0);
+          } else if (j && String(j.biz_code || '') === 'POINTS_DAILY_CLAIM_ALREADY_CLAIMED') {
             done(true, '今日已领取', 0);
           } else {
-            // 兜底：比对余额
             readBalance().then(function(bal){
               if (bal !== null && baseBalance > 0 && bal > baseBalance) {
                 done(true, '领取成功', bal - baseBalance);
@@ -130,40 +160,66 @@ object PageTasks {
         .catch(function(e){ done(false, 'claim 网络错误：' + e, 0); });
     }
 
-    if (typeof window.initAliyunCaptcha !== 'function') {
-      done(false, '页面未加载验证码 SDK', 0);
-      return;
-    }
-    try {
-      window.initAliyunCaptcha({
-        SceneId: '1pkmy0x3',
-        prefix: 'hk1r5l',
-        mode: 'embed',
-        element: '#__tyd_cap',
-        button: '#__tyd_cap_btn',
-        language: 'cn',
-        slideStyle: {width: 360, height: 40},
-        getInstance: function(){ return null; },
-        onBizResultCallback: function(){ return null; },
-        captchaVerifyCallback: function(param){
-          if (!got) { got = param; submit(param); }
-          return {captchaResult: true, bizResult: true};
-        }
-      });
-    } catch(e) {
-      done(false, '验证码初始化失败：' + e, 0);
+    function run() {
+      try {
+        window.initAliyunCaptcha({
+          SceneId: '1pkmy0x3',
+          prefix: 'hk1r5l',
+          mode: 'embed',
+          element: '#captcha-element',
+          button: '#sendCodeButton',
+          language: 'cn',
+          slideStyle: {width: 360, height: 40},
+          getInstance: function(){ return null; },
+          onBizResultCallback: function(){ return null; },
+          captchaVerifyCallback: function(param){
+            try { if (!got) { got = param; submit(param); } } catch(e) {}
+            return {captchaResult: true, bizResult: true};
+          }
+        });
+        log('initAliyunCaptcha ok');
+        // ★ 让隐藏按钮获得焦点：无痕验证据此判断"真实可交互环境"
+        // ★ 400ms 后聚焦并**主动点击**：无痕验证由按钮点击触发，
+        //   只 focus 不点，回调永远不会来。
+        setTimeout(function(){
+          try {
+            b.tabIndex = 0;
+            b.focus();
+            log('btn focused');
+            var r = b.getBoundingClientRect();
+            var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){
+              try {
+                b.dispatchEvent(new MouseEvent(n, {
+                  bubbles: true, cancelable: true, view: window, button: 0,
+                  clientX: cx, clientY: cy
+                }));
+              } catch(e) {}
+            });
+            try { b.click(); } catch(e) {}
+            log('btn clicked');
+          } catch(e) { log('btn err: ' + e); }
+        }, 400);
+      } catch(e) {
+        done(false, '验证码初始化失败：' + e, 0);
+      }
     }
 
-    // 触发一次（无痕模式下会直接回调）
+    // ★ 自己注入 SDK，不等页面加载
+    if (window.initAliyunCaptcha) {
+      run();
+    } else {
+      var sc = document.createElement('script');
+      sc.src = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+      sc.onload = function(){ log('sdk script loaded'); run(); };
+      sc.onerror = function(){ done(false, '验证码 SDK 下载失败', 0); };
+      document.head.appendChild(sc);
+    }
+
+    // 助手用 30 秒兜底；这里留 20 秒
     setTimeout(function(){
-      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){
-        try { btn.dispatchEvent(new MouseEvent(t, {bubbles:true, cancelable:true, view:window})); } catch(e){}
-      });
-      try { btn.click(); } catch(e){}
-    }, 800);
-
-    // 兜底：12 秒还没回调就超时
-    setTimeout(function(){ if (!got) done(false, '验证码未通过（可能需要人工）', 0); }, 12000);
+      if (!got) done(false, '验证码未通过（20 秒）', 0);
+    }, 20000);
   }
 
   readBalance().then(function(b){ baseBalance = b || 0; log('base=' + baseBalance); });

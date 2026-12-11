@@ -517,6 +517,27 @@ class RaccoonProvider(
             //
             //   关键技巧：**手机 UA 下阿里云走无痕验证，自动通过**；
             //   桌面 UA 会被判 SLIDING（必须人工拖滑块）。这一条是实测出来的。
+
+            // ★★ 先做纯 HTTP 前置判断：今天是不是已经领过了？
+            //
+            //   prepare 是普通接口，不需要验证码。如果它回「已领取」或拿不到
+            //   claim_token，就直接返回「今日已领取」，**完全不必开 WebView**。
+            //   否则每次批量签到都会为一句「今天签过了」付一次页面启动（3~5 秒
+            //   + 一次验证码流程），用户看到的就是「明明签过了还在跑、还失败」。
+            val pre = prepareClaimToken(credential)
+            when {
+                pre.alreadyClaimed -> return ProviderActionResult(
+                    ok = true,
+                    message = "今日已领取",
+                    total = balanceOf(credential) ?: 0L,
+                    kind = "already",
+                )
+                pre.error != null -> {
+                    // 接口本身报错（凭证失效等）：如实报，别用 WebView 白跑
+                    return ProviderActionResult.failure(pre.error)
+                }
+            }
+
             val webResult = hooks.onWebViewClaim(ID, credential.userId, credential.accessToken)
             if (webResult.ok && webResult.points > 0) {
                 val after = balanceOf(credential)
@@ -544,6 +565,63 @@ class RaccoonProvider(
             )
         } catch (e: Exception) {
             ProviderActionResult.failure(e.message ?: "领取失败")
+        }
+    }
+
+    /**
+     * 前置探测：今天还能不能领。
+     *
+     * 只发一个纯 HTTP 请求（不需要验证码），用来判断「今天是不是已经领过了」。
+     * 结果三态：
+     *  - [Prepared.alreadyClaimed] = true → 今天已领，直接返回，不开 WebView
+     *  - [Prepared.error] 非空 → 接口报错（凭证失效等），如实上报
+     *  - 两者都没有 → 可以领，claimToken 里带着 token
+     */
+    private data class Prepared(
+        val alreadyClaimed: Boolean = false,
+        val claimToken: String = "",
+        val error: String? = null,
+    )
+
+    private fun prepareClaimToken(credential: Credential): Prepared {
+        return runCatching {
+            val (status, text) = postJson(
+                "$host/api/web/points/v2/daily-claim/prepare",
+                "{}",
+                jsonHeaders(credential),
+            )
+            val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+                ?: return Prepared(error = "prepare 响应非 JSON：HTTP $status")
+            val biz = json.get("biz_code")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            // 已领取：上游用这个业务码表示（HTTP 通常也是 400，但语义是幂等成功）
+            if (biz.contains("ALREADY_CLAIMED", ignoreCase = true)) {
+                return Prepared(alreadyClaimed = true)
+            }
+            val token = json.getAsJsonObject("data")
+                ?.get("claim_token")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            if (token.isEmpty()) {
+                if (status !in 200..299) {
+                    return Prepared(
+                        error = "领取准备接口失败（HTTP $status）：" +
+                            (json.get("message")?.takeIf { it.isJsonPrimitive }?.asString ?: text.take(120)),
+                    )
+                }
+                // ★ 200 但没有 token，还要看业务码：只有明确「已领取」才算已经领过。
+                //   鉴权失败 / 活动下线等也会返回 200 + 空 token，
+                //   当成「已领取」会把真实故障伪装成正常状态（用户以为签过了）。
+                val authLike = biz.contains("AUTH", ignoreCase = true) ||
+                    biz.contains("UNAUTHORIZED", ignoreCase = true) ||
+                    biz.contains("FORBIDDEN", ignoreCase = true)
+                if (authLike) {
+                    val msg = json.get("message")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                    return Prepared(error = "登录态失效（$biz）：$msg")
+                }
+                // 其余情况（活动下线、今天没开放等）按「今天没有可领的」处理
+                return Prepared(alreadyClaimed = true)
+            }
+            Prepared(claimToken = token)
+        }.getOrElse { e ->
+            Prepared(error = "领取准备异常：" + (e.message ?: e.javaClass.simpleName))
         }
     }
 

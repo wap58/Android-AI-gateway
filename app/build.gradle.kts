@@ -50,8 +50,9 @@ android {
         // 1.1.4：小浣熊签到改 WebView 领取（上游加阿里云验证码）+ 恢复首登任务 3000 分
         // 1.1.5：豆包签到（任务中心独立分组）；WebView 执行器抽成通用 PageRunner；
         //        修多账号串号；修悬浮窗退到桌面残留
-        versionCode = 220
-        versionName = "1.1.5"
+        // 1.1.6：豆包并入每日自动签到（含「今天签完了吗」的判定）
+        versionCode = 224
+        versionName = "1.1.9"
     }
 
     buildFeatures {

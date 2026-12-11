@@ -456,7 +456,10 @@ class GatewayEngine(
      */
     private fun performAutoCheckin(): Boolean {
         val groups = checkinGroups()
-        if (groups.isEmpty()) {
+        // 豆包不在 provider 体系里（不能反代对话），所以单独收集。
+        // 它没有账号时 legacy 分支照常工作；有账号时与非 provider 站点一同执行。
+        val doubaoList = runCatching { doubaoAccounts.all() }.getOrDefault(emptyList())
+        if (groups.isEmpty() && doubaoList.isEmpty()) {
             autoCheckinPrefs.setLastResult(false, "没有支持签到/任务的账号")
             return false
         }
@@ -476,12 +479,30 @@ class GatewayEngine(
                 failures.add("${it.nickname.ifEmpty { it.uid }}：${it.message}")
             }
         }
+
+        // ── 豆包（非 provider）──────────────────────────────
+        // 每个账号串行跑（PageRunner 内部有锁，这里串行只是让进度更直观）。
+        // force=false：今天已签会直接跳过，不重复开页面。
+        for (entry in doubaoList) {
+            total++
+            val r = runCatching { doubaoCheckin(entry.uid) }.getOrElse { e ->
+                dev.aigw.core.provider.WebViewClaimResult(
+                    false, "豆包签到异常：" + (e.message ?: e.javaClass.simpleName),
+                )
+            }
+            if (r.ok) ok++ else failures.add("${entry.nickname.ifEmpty { entry.uid }}：${r.message}")
+        }
+
         val failed = total - ok
         val text = buildString {
             append("签到 $ok/$total")
             if (failed > 0) append("，失败 $failed")
             if (failures.isNotEmpty()) append("（${failures.take(3).joinToString("；")}）")
         }
+        // ★ 落一条日志：自动签到失败时，光看界面「失败 N 个」分不清是哪个站、
+        //   什么原因。调度器每小时重试一次，用户只会看到反复失败却无从下手。
+        log("自动签到：$text")
+        if (failures.isNotEmpty()) log("自动签到失败明细：${failures.joinToString(" | ")}")
         autoCheckinPrefs.setLastResult(failed == 0, text)
         return failed == 0
     }
@@ -547,8 +568,10 @@ class GatewayEngine(
      */
     fun allCheckinTargetsDone(): Boolean {
         val groups = checkinGroups()
-        if (groups.isEmpty()) return true
+        val doubaoList = runCatching { doubaoAccounts.all() }.getOrDefault(emptyList())
+        if (groups.isEmpty() && doubaoList.isEmpty()) return true
         val now = nowMillis()
+        val today = dev.aigw.core.usage.AutoCheckinPrefs.dayKeyOf(now)
         for ((_, targets) in groups) {
             val providerId = targets.firstOrNull()?.providerId.orEmpty()
             if (providerId.isEmpty()) continue
@@ -558,6 +581,12 @@ class GatewayEngine(
                 scope = providerId,
             )
             if (!done) return false
+        }
+        // ★ 豆包也必须参与判定。
+        //   漏了这一步的话：豆包签完了，但判定只看 provider，会一直返回「没完成」，
+        //   调度器就每分钟把整批重跑一遍 —— 正是 11-25 那个 bug 的同款形态。
+        for (entry in doubaoList) {
+            if (doubaoCheckedDay[entry.uid] != today) return false
         }
         return true
     }
@@ -1161,6 +1190,25 @@ class GatewayEngine(
         // 单账号动作：成功后立刻刷一次该账号额度，用户点一下就能看到最新数字。
         // 批量路径不走这里（见 performActionAll），否则 N 个账号会多打 N 次额度接口。
         if (result.ok) refreshCredits(providerId, uid)
+        // ★ 单账号签到成功也要写日锁。
+        //
+        //   之前只有 performActionAll（批量）末尾写，手动点单个账号不写。
+        //   于是「手动点成一个，再点批量签到」时，批量不知道今天已经签过，
+        //   会把整批重跑一遍 —— 小浣熊会被阿里云验证码再次拦住并报失败
+        //   （同一 SceneId 短时间重复初始化会进冷却）。
+        //
+        //   ★ 但**只有该供应商只有一个账号时才敢写**：
+        //     日锁的粒度是 providerId（整站），多账号供应商（如 Trae 两个号）
+        //     成功一个就记「整站已签」，另一个号当天就再也不会重试。
+        //     批量路径用「整批都成功」来判定，单账号路径没有这个信息，
+        //     所以这里保守只处理单账号情形。
+        if (result.ok && action == ACTION_CHECKIN) {
+            val providerAction = runCatching { checkinActionOf(providerId) }.getOrNull()
+            val accountCount = runCatching { accounts(providerId).size }.getOrDefault(0)
+            if (providerAction == ACTION_CHECKIN && accountCount <= 1) {
+                markProviderChecked(providerId)
+            }
+        }
         return result
     }
 
@@ -1208,12 +1256,6 @@ class GatewayEngine(
         }
     }
 
-    /**
-     * 豆包签到（单账号）。从任务中心调用。
-     *
-     * 与 provider 的签到不同：豆包没有 ProviderAccount，走独立的 [doubaoAccounts]。
-     * 结果写回存储，任务中心直接读。
-     */
     /**
      * 豆包签到（单账号）。从任务中心调用。
      *

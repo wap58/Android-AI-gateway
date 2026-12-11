@@ -107,8 +107,11 @@ fun TaskCenterScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> U
             }
             Text(
                 text = buildString {
-                    append("签到作用于 Trae、WorkBuddy、小浣熊（国际版没有签到制度，自动跳过）；")
+                    append("签到作用于 Trae、WorkBuddy、小浣熊、豆包（国际版没有签到制度，自动跳过）；")
                     append("任务作用于 Loomy 新手任务与 WorkBuddy 一键任务；额度刷新作用于全部账号。")
+                    if (state.doubaoAccounts.isNotEmpty()) {
+                        append("\n豆包 ${state.doubaoAccounts.size} 个账号也参与每日自动签到。")
+                    }
                     if (checkinTargets.isNotEmpty()) {
                         append("\n本次签到会动到：")
                         append(checkinTargets.entries.joinToString("、") { "${it.key} ${it.value} 个" })

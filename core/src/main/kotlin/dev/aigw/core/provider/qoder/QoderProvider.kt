@@ -781,7 +781,17 @@ class QoderProvider(
             return if (already > 0) {
                 ProviderActionResult.success("今日已签到").copy(kind = "already")
             } else {
-                ProviderActionResult.success("当前没有可领取的活动").copy(kind = "already")
+                // ★ 「没有可领取的活动」不等于「已签到」。
+                //
+                //   2026-11-19 10:00 起官方把活动收紧到 Pro 试用期与付费订阅用户
+                //   （Lite/Pro/Pro+/Ultra），免费体验版不再开放领取 —— 免费账号
+                //   每天都会落到这个分支。
+                //
+                //   以前这里标 kind=already，界面显示「今日已签到」，看着像正常签到；
+                //   实际是「这个账号没资格」。用户会以为功能坏了却找不到原因。
+                //   改成 unsupported，与「已签」区分开，界面能如实说明。
+                ProviderActionResult.success("本轮无可领取活动（免费账号已不适用）")
+                    .copy(kind = "unsupported")
             }
         }
 

@@ -32,6 +32,7 @@ class RaccoonProviderTest {
         const val SETTING_INFO_PATH = "/api/web/office/v3/setting_info"
         const val BILLS_PATH = "/api/web/points/v1/bills"
         const val BALANCE_PATH = "/api/web/points/v1/balance"
+        const val PREPARE_PATH = "/api/web/points/v2/daily-claim/prepare"
     }
 
     private fun account() = ProviderAccount(
@@ -326,6 +327,7 @@ class RaccoonProviderTest {
         )
         withUpstreamRoutes(
             BALANCE_PATH to """{"code":0,"data":{"available_points":6796}}""",
+            PREPARE_PATH to """{"biz_code":"OK","code":0,"data":{"claim_token":"tk-1","business_date":"2026-12-12","points":300}}""",
         ) { base ->
             val result = RaccoonProvider(hooks = hooks, host = base)
                 .performAction(account(), ACTION_CHECKIN, JsonObject())
@@ -347,6 +349,7 @@ class RaccoonProviderTest {
         )
         withUpstreamRoutes(
             BALANCE_PATH to """{"code":0,"data":{"available_points":6496}}""",
+            PREPARE_PATH to """{"biz_code":"OK","code":0,"data":{"claim_token":"tk-1"}}""",
         ) { base ->
             val result = RaccoonProvider(hooks = hooks, host = base)
                 .performAction(account(), ACTION_CHECKIN, JsonObject())
@@ -367,6 +370,7 @@ class RaccoonProviderTest {
         )
         withUpstreamRoutes(
             BALANCE_PATH to """{"code":0,"data":{"available_points":6496}}""",
+            PREPARE_PATH to """{"biz_code":"OK","code":0,"data":{"claim_token":"tk-1"}}""",
         ) { base ->
             val result = RaccoonProvider(hooks = hooks, host = base)
                 .performAction(account(), ACTION_CHECKIN, JsonObject())

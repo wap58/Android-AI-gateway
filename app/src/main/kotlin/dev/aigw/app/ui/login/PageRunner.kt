@@ -129,6 +129,15 @@ object PageRunner {
      * 阻塞执行一次页面任务。调用方通常是后台线程。
      */
     fun run(context: Context, spec: Spec): dev.aigw.core.provider.WebViewClaimResult {
+        // ★ 悬浮窗权限是硬前提：没有它 addView 会抛 BadTokenException，
+        //   报错信息对用户毫无意义（"Unable to add window ... permission denied"）。
+        //   提前查一次，给出可操作的提示。
+        if (!android.provider.Settings.canDrawOverlays(context)) {
+            return dev.aigw.core.provider.WebViewClaimResult(
+                false,
+                "缺少悬浮窗权限，无法在后台领取。请到系统设置里给天元鼎开启「显示在其他应用上层」",
+            )
+        }
         if (!lock.tryLock(spec.timeoutSeconds + 30, TimeUnit.SECONDS)) {
             return dev.aigw.core.provider.WebViewClaimResult(false, "已有其它任务在运行，等待超时")
         }
@@ -210,6 +219,14 @@ object PageRunner {
                     domStorageEnabled = true
                     databaseEnabled = true
                     loadsImagesAutomatically = true
+                    // ★ 视口要按桌面渲染。
+                    //   只用桌面 UA 而不用 useWideViewPort 时，页面仍按移动端 360dp
+                    //   布局（日志里 window.innerWidth=360）。阿里云验证码 SDK 会读
+                    //   视口尺寸判断环境，过窄可能被当成异常终端，导致
+                    //   captchaVerifyCallback 永不触发（实测：SDK 起来了、按钮点了，
+                    //   回调一次都没来）。
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
                     userAgentString = spec.userAgent
                     cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                     mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
