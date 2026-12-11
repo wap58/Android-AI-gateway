@@ -35,6 +35,7 @@ import dev.aigw.app.ui.providers.ProviderUiActions
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.provider.ACTION_CHECKIN
 import dev.aigw.core.provider.ACTION_FIRST_LOGIN
+import dev.aigw.core.provider.ACTION_FIRST_LOGIN_MOBILE
 
 object RaccoonUi : ProviderUi {
 
@@ -123,9 +124,15 @@ object RaccoonUi : ProviderUi {
                 ChoiceChip("首登任务", false) {
                     actions.onAction(id, status.uid, ACTION_FIRST_LOGIN, JsonObject())
                 }
+                // 移动端登录奖励（另一份 3000）。与桌面端是两条独立链路，
+                // 上游按客户端头判定发哪一份，同一个账号两份都能拿。
+                ChoiceChip("移动端首登", false) {
+                    actions.onAction(id, status.uid, ACTION_FIRST_LOGIN_MOBILE, JsonObject())
+                }
             }
             Text(
-                text = "「领取积分」= 每日 300（需过验证码）；「首登任务」= 桌面端登录奖励 3000，仅新账号可领一次。",
+                text = "「领取积分」= 每日 300（需过验证码）；" +
+                    "「首登任务」= 桌面端登录奖励 3000；「移动端首登」= 移动端登录奖励 3000。两个首登各一次。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

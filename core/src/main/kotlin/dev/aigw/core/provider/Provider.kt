@@ -65,6 +65,14 @@ const val ACTION_TASKS = "tasks"
 const val ACTION_FIRST_LOGIN = "first_login"
 
 /**
+ * **移动端**首登任务：领移动端登录奖励（一次性，与桌面端各 3000）。
+ *
+ * 小浣熊用：桌面端与移动端是两条独立链路，上游按客户端头判定发哪一份，
+ * 同一个账号两份都能拿。所以分成两个按钮，各自有独立的一次性状态。
+ */
+const val ACTION_FIRST_LOGIN_MOBILE = "first_login_mobile"
+
+/**
  * 一个额度包/账本条目。
  *
  * 字段缺失一律用 0（金额类）或空串（文本类），不要编造。

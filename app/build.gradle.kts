@@ -51,8 +51,8 @@ android {
         // 1.1.5：豆包签到（任务中心独立分组）；WebView 执行器抽成通用 PageRunner；
         //        修多账号串号；修悬浮窗退到桌面残留
         // 1.1.6：豆包并入每日自动签到（含「今天签完了吗」的判定）
-        versionCode = 224
-        versionName = "1.1.9"
+        versionCode = 225
+        versionName = "1.1.10"
     }
 
     buildFeatures {

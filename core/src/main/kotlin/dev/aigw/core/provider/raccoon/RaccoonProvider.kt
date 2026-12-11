@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dev.aigw.core.provider.ACTION_CHECKIN
 import dev.aigw.core.provider.ACTION_FIRST_LOGIN
+import dev.aigw.core.provider.ACTION_FIRST_LOGIN_MOBILE
 import dev.aigw.core.provider.AggregatedChatCall
 import dev.aigw.core.provider.AuthKind
 import dev.aigw.core.provider.ChatCall
@@ -420,6 +421,9 @@ class RaccoonProvider(
     ): ProviderActionResult = when (action) {
         ACTION_CHECKIN -> checkin(account)
         ACTION_FIRST_LOGIN -> firstLoginReward(account)
+        // 移动端登录奖励（3000）。与桌面端是两条独立链路：
+        // 上游按请求头里的客户端平台判定发哪一份，所以必须换一整套移动端头。
+        ACTION_FIRST_LOGIN_MOBILE -> firstLoginRewardMobile(account)
         else -> ProviderActionResult.unsupported(action)
     }
 
@@ -442,18 +446,27 @@ class RaccoonProvider(
      * 2026-12-09 改签到机制时，这段逻辑被整段替换掉了，导致新账号拿不到这 3000 分。
      * 现在恢复为独立动作，不参与每日签到流程（它是**一次性**的，重复调会被上游幂等拒绝）。
      */
-    private fun firstLoginReward(account: ProviderAccount): ProviderActionResult {
+    private fun firstLoginReward(account: ProviderAccount): ProviderActionResult =
+        firstLoginRewardInternal(account, mobile = false)
+
+    /** 领**移动端**登录奖励（3000 积分）。与桌面端同一套逻辑，只换路径与客户端头。 */
+    private fun firstLoginRewardMobile(account: ProviderAccount): ProviderActionResult =
+        firstLoginRewardInternal(account, mobile = true)
+
+    private fun firstLoginRewardInternal(account: ProviderAccount, mobile: Boolean): ProviderActionResult {
         val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
+        val label = if (mobile) "移动端" else "桌面端"
         return try {
             val before = balanceOf(credential)
             val (status, text) = postJson(
-                "$host$PATH_GRANT",
+                "$host" + if (mobile) PATH_GRANT_MOBILE else PATH_GRANT,
                 "{}",
-                jsonHeaders(credential) + desktopHeaders(),
+                jsonHeaders(credential) + if (mobile) mobileHeaders() else desktopHeaders(),
             )
             if (status !in 200..299) {
                 return ProviderActionResult.failure(
-                    "首登任务失败（HTTP $status）：" + extractMessage(text).ifEmpty { text.take(120) },
+                    "${label}首登任务失败（HTTP $status）：" +
+                        extractMessage(text).ifEmpty { text.take(120) },
                 )
             }
             val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
@@ -473,23 +486,24 @@ class RaccoonProvider(
             if (points > 0) {
                 return ProviderActionResult(
                     ok = true,
-                    message = "首登奖励 +$points 积分" + if (after != null) "（余额 $after）" else "",
+                    message = "${label}首登奖励 +$points 积分" +
+                        if (after != null) "（余额 $after）" else "",
                     amount = points,
                     total = after ?: 0L,
                     kind = "claimed",
                 )
             }
             if (granted) {
-                return ProviderActionResult.success("首登奖励已发放")
+                return ProviderActionResult.success("${label}首登奖励已发放")
             }
             // 没有 granted 也没有积分变化 = 之前已经领过（上游幂等，不报错）
             ProviderActionResult(
                 ok = true,
-                message = "首登奖励已领取过" + if (after != null) "（余额 $after）" else "",
+                message = "${label}首登奖励已领取过" + if (after != null) "（余额 $after）" else "",
                 kind = "already",
             )
         } catch (e: Exception) {
-            ProviderActionResult.failure(e.message ?: "首登任务失败")
+            ProviderActionResult.failure(e.message ?: "${label}首登任务失败")
         }
     }
 
@@ -808,6 +822,17 @@ class RaccoonProvider(
         "X-Client-Version" to CLIENT_VERSION,
     )
 
+    /**
+     * 移动端客户端标识头。
+     *
+     * 上游按这套头判定「请求来自手机 App」，从而发放移动端登录奖励（另一份 3000）。
+     * 与桌面端那套互斥：带桌面头只发桌面奖励，带移动头只发移动奖励。
+     */
+    private fun mobileHeaders(): Map<String, String> = mapOf(
+        "X-Client-Platform" to CLIENT_PLATFORM_MOBILE,
+        "X-Client-Version" to CLIENT_VERSION_MOBILE,
+    )
+
     /** 上游 `created_at` 是 ISO-8601 字符串，转毫秒；解析不了就当未知（0）。 */
     private fun isoMillisOf(value: String): Long = runCatching {
         OffsetDateTime.parse(value.trim()).toInstant().toEpochMilli()
@@ -929,6 +954,25 @@ class RaccoonProvider(
         /** 桌面端登录奖励（不是每日签到）。 */
         const val PATH_GRANT = "/api/web/desktop/v1/login/points/grant"
 
+        /**
+         * **移动端**登录奖励（3000 积分），与桌面端是两条独立链路。
+         *
+         * 上游按请求头里的客户端平台判定发哪一份：桌面发 desktop 那份，
+         * 移动端发 mobile 那份。同一个账号可以两份都拿（各 3000）。
+         */
+        const val PATH_GRANT_MOBILE = "/api/web/mobile/v1/login/points/grant"
+
+        /**
+         * 移动端客户端标识（**必须逐字是 `app-android`**）。
+         *
+         * 上游按这个值判定「请求来自安卓 App」，只认这一个：
+         * `app-ios` / `h5` / `android` 都会返回 `granted:false`（静默不发）。
+         * 来源：ShourGG/xhx-manager 的 server/services/xhx.py（2026-12-11 更新）。
+         */
+        const val CLIENT_PLATFORM_MOBILE = "app-android"
+
+        const val CLIENT_VERSION_MOBILE = "1.0.0"
+
 
         /** 积分流水明细。 */
         const val PATH_BILLS = "/api/web/points/v1/bills"
@@ -953,6 +997,7 @@ class RaccoonProvider(
         const val CLIENT_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 
         /** 对话默认停止符，与官方 Web 前端一致。 */
         const val DEFAULT_STOP = "<|endofmessage|>"
