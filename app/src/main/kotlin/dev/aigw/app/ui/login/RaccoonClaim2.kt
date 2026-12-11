@@ -66,6 +66,18 @@ object RaccoonClaim2 {
     private val main = Handler(Looper.getMainLooper())
 
     /**
+     * 串行锁 —— **多账号必须串行**。
+     *
+     * CookieManager 是进程级单例：两个账号同时领取时，后者会覆盖前者的
+     * xhx_token cookie，前者的页面请求就会带着别人的登录态打上游，
+     * 表现为「另一个账号超时 / 鉴权失败」。
+     *
+     * 所以同一时刻只允许一个账号跑领取流程，其余排队等。
+     * 单账号一次约 4 秒，排 2~3 个账号也就十几秒，可以接受。
+     */
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+
+    /**
      * 领取入口：阻塞后台线程，内部用悬浮窗跑 WebView。
      */
     fun claim(context: Context, token: String): dev.aigw.core.provider.WebViewClaimResult {
@@ -73,7 +85,19 @@ object RaccoonClaim2 {
             return dev.aigw.core.provider.WebViewClaimResult(false, "缺少签到令牌")
         }
         val app = context.applicationContext
-        currentToken = token
+
+        // 多账号串行：等前一个账号跑完再开始（见 lock 的说明）
+        if (!lock.tryLock(90, TimeUnit.SECONDS)) {
+            return dev.aigw.core.provider.WebViewClaimResult(false, "已有其它账号在领取，等待超时")
+        }
+        try {
+            return claimLocked(app, token)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun claimLocked(app: Context, token: String): dev.aigw.core.provider.WebViewClaimResult {
         val latch = CountDownLatch(1)
         val out = AtomicReference(dev.aigw.core.provider.WebViewClaimResult(false, "未开始"))
 
@@ -113,6 +137,19 @@ object RaccoonClaim2 {
                 web = wv
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
+                // ★ 先清掉上一个账号留下的 cookie 与缓存。
+                //   多账号串行时，如果不清，新账号的页面可能带着别人的会话打开，
+                //   或命中旧账号的本地缓存，导致领错账号/鉴权失败。
+                runCatching {
+                    val prev = cm.getCookie(HOST).orEmpty()
+                    if (prev.contains("xhx_token")) {
+                        cm.setCookie(HOST, "xhx_token=; path=/; domain=.xiaohuanxiong.com; Max-Age=0")
+                        cm.setCookie("https://www.xiaohuanxiong.com", "xhx_token=; path=/; domain=.xiaohuanxiong.com; Max-Age=0")
+                        cm.flush()
+                        Log.d(TAG, "cleared previous cookie")
+                    }
+                }
+                wv.clearCache(true)
                 cm.setAcceptThirdPartyCookies(wv, true)
                 cm.setCookie(HOST, "xhx_token=$token; path=/; domain=.xiaohuanxiong.com")
                 cm.setCookie("https://www.xiaohuanxiong.com", "xhx_token=$token; path=/; domain=.xiaohuanxiong.com")
@@ -144,7 +181,7 @@ object RaccoonClaim2 {
                         Log.d(TAG, "onPageFinished: $url")
                         if (v != null && !injected && (url ?: "").contains("xiaohuanxiong.com")) {
                             // 等 DOM 有内容再注入
-                            waitThenInject(v, 0) { injected = true }
+                            waitThenInject(v, token, 0) { injected = true }
                         }
                     }
                 }
@@ -189,10 +226,10 @@ object RaccoonClaim2 {
     }
 
     /** 等 DOM 有内容再注入，避免 SPA 未挂载导致 fetch 失败。 */
-    private fun waitThenInject(view: WebView, attempt: Int, onInject: () -> Unit) {
+    private fun waitThenInject(view: WebView, token: String, attempt: Int, onInject: () -> Unit) {
         if (attempt > 16) {
             Log.d(TAG, "DOM 等待超时，强行注入")
-            onInject(); inject(view); return
+            onInject(); inject(view, token); return
         }
         view.evaluateJavascript(
             "(function(){var t=(document.body&&document.body.innerText)||'';" +
@@ -201,19 +238,18 @@ object RaccoonClaim2 {
             val ready = r?.contains("ready") == true
             if (ready) {
                 Log.d(TAG, "DOM ready @$attempt")
-                onInject(); inject(view)
+                onInject(); inject(view, token)
                 main.postDelayed({ tapKeys(view) }, 1800L)
                 main.postDelayed({ tapKeys(view) }, 6500L)
                 main.postDelayed({ tapKeys(view) }, 13000L)
             } else {
-                main.postDelayed({ waitThenInject(view, attempt + 1, onInject) }, 1000L)
+                main.postDelayed({ waitThenInject(view, token, attempt + 1, onInject) }, 1000L)
             }
         }
     }
 
     /** 注入领取脚本 —— 照抄小浣熊助手 claimJs。 */
-    private fun inject(view: WebView?) {
-        val token = currentToken
+    private fun inject(view: WebView?, token: String) {
         val js = """
 (function(){
   if (window._cs) return;
@@ -308,7 +344,4 @@ object RaccoonClaim2 {
         } catch (_: Throwable) {
         }
     }
-
-    @Volatile
-    private var currentToken = ""
 }
