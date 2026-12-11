@@ -34,6 +34,7 @@ import dev.aigw.app.ui.providers.ProviderUi
 import dev.aigw.app.ui.providers.ProviderUiActions
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.provider.ACTION_CHECKIN
+import dev.aigw.core.provider.ACTION_FIRST_LOGIN
 
 object RaccoonUi : ProviderUi {
 
@@ -116,9 +117,15 @@ object RaccoonUi : ProviderUi {
                 ChoiceChip("领取积分", false) {
                     actions.onAction(id, status.uid, ACTION_CHECKIN, JsonObject())
                 }
+                // 首登任务：领桌面端登录奖励 3000 积分（一次性）。
+                // 靠 X-Client-Platform: desktop-windows 头触发，与每日签到是两条链路，
+                // 所以单独一个按钮 —— 混在一起会让「今天已领」和「从来没领过」分不清。
+                ChoiceChip("首登任务", false) {
+                    actions.onAction(id, status.uid, ACTION_FIRST_LOGIN, JsonObject())
+                }
             }
             Text(
-                text = "上游已改为每天首次访问网页自动发放 300 积分，点按钮可能显示「今日已领取」。",
+                text = "「领取积分」= 每日 300（需过验证码）；「首登任务」= 桌面端登录奖励 3000，仅新账号可领一次。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.sun.net.httpserver.HttpServer
 import dev.aigw.core.provider.ACTION_CHECKIN
+import dev.aigw.core.provider.ACTION_FIRST_LOGIN
 import dev.aigw.core.provider.ErrorKind
 import dev.aigw.core.provider.ProviderAccount
 import dev.aigw.core.provider.ProviderHooks
@@ -371,6 +372,70 @@ class RaccoonProviderTest {
                 .performAction(account(), ACTION_CHECKIN, JsonObject())
             assertFalse(result.ok, "不能假报成功：${result.message}")
             assertTrue(result.message.contains("手动领取"), result.message)
+        }
+    }
+
+    /**
+     * 首登任务：领桌面端登录奖励 3000。
+     *
+     * 这条链路和每日签到完全独立 —— 它靠 X-Client-Platform: desktop-windows
+     * 头触发，上游只对官方桌面客户端发这笔奖励。
+     * 2026-12-09 改签到机制时被整段覆盖掉了，现在恢复成独立动作。
+     */
+    @Test
+    fun `首登任务领取桌面端登录奖励 3000`() {
+        var gotPlatform = ""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext(GRANT_PATH) { ex ->
+            gotPlatform = ex.requestHeaders.getFirst("X-Client-Platform").orEmpty()
+            val body = """{"code":0,"data":{"granted":true,"popup":{"points":3000}}}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext(BALANCE_PATH) { ex ->
+            val body = """{"code":0,"data":{"available_points":6300}}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val result = RaccoonProvider(host = base)
+                .performAction(account(), ACTION_FIRST_LOGIN, JsonObject())
+            assertTrue(result.ok, result.message)
+            assertEquals("desktop-windows", gotPlatform, "必须带桌面端标识头，否则上游不发奖励")
+            assertEquals(3000L, result.amount, result.message)
+            assertEquals("claimed", result.kind, result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    /**
+     * 首登奖励已经领过：上游幂等返回，不报错也不重复发。
+     */
+    @Test
+    fun `首登任务重复领取不报错`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext(GRANT_PATH) { ex ->
+            val body = """{"code":0,"data":{"granted":false}}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext(BALANCE_PATH) { ex ->
+            val body = """{"code":0,"data":{"available_points":9300}}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val result = RaccoonProvider(host = base)
+                .performAction(account(), ACTION_FIRST_LOGIN, JsonObject())
+            assertTrue(result.ok, "已领过不算失败：${result.message}")
+            assertEquals("already", result.kind, result.message)
+        } finally {
+            server.stop(0)
         }
     }
 

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dev.aigw.core.provider.ACTION_CHECKIN
+import dev.aigw.core.provider.ACTION_FIRST_LOGIN
 import dev.aigw.core.provider.AggregatedChatCall
 import dev.aigw.core.provider.AuthKind
 import dev.aigw.core.provider.ChatCall
@@ -418,7 +419,78 @@ class RaccoonProvider(
         payload: JsonObject,
     ): ProviderActionResult = when (action) {
         ACTION_CHECKIN -> checkin(account)
+        ACTION_FIRST_LOGIN -> firstLoginReward(account)
         else -> ProviderActionResult.unsupported(action)
+    }
+
+    /**
+     * 首登任务：领**桌面端登录奖励**（3000 积分）。
+     *
+     * ## 为什么单独做成一个按钮
+     *
+     * 这笔奖励和每日签到是**两条完全不同的链路**：
+     *
+     *   | 奖励             | 接口                                          | 触发条件 |
+     *   |------------------|-----------------------------------------------|----------|
+     *   | 新人注册礼包 3000 | 注册时服务端自动发                            | 无需操作 |
+     *   | **桌面端登录 3000** | `POST /api/web/desktop/v1/login/points/grant` | **必须带桌面客户端头** |
+     *   | 每日积分 300      | `POST .../daily-claim`（需阿里云验证码）      | 每天手动领 |
+     *
+     * 上游靠 `X-Client-Platform: desktop-windows` + `X-Client-Version` 判定
+     * 「请求来自官方桌面客户端」，缺了这两个头就**不发**（但也不报错）。
+     *
+     * 2026-12-09 改签到机制时，这段逻辑被整段替换掉了，导致新账号拿不到这 3000 分。
+     * 现在恢复为独立动作，不参与每日签到流程（它是**一次性**的，重复调会被上游幂等拒绝）。
+     */
+    private fun firstLoginReward(account: ProviderAccount): ProviderActionResult {
+        val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
+        return try {
+            val before = balanceOf(credential)
+            val (status, text) = postJson(
+                "$host$PATH_GRANT",
+                "{}",
+                jsonHeaders(credential) + desktopHeaders(),
+            )
+            if (status !in 200..299) {
+                return ProviderActionResult.failure(
+                    "首登任务失败（HTTP $status）：" + extractMessage(text).ifEmpty { text.take(120) },
+                )
+            }
+            val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+            val data = obj?.objOrNull("data")
+
+            // 上游成功时积分在 data.popup.points（不是 data.points）
+            val granted = data?.boolOrNull("granted") == true
+            val popupPoints = data?.objOrNull("popup")?.firstLong("points")
+                ?: data?.firstLong("points")
+                ?: 0L
+
+            // 用余额差兜底（上游口径变动时不至于漏报）
+            val after = balanceOf(credential)
+            val delta = if (before != null && after != null) after - before else 0L
+            val points = maxOf(popupPoints, delta)
+
+            if (points > 0) {
+                return ProviderActionResult(
+                    ok = true,
+                    message = "首登奖励 +$points 积分" + if (after != null) "（余额 $after）" else "",
+                    amount = points,
+                    total = after ?: 0L,
+                    kind = "claimed",
+                )
+            }
+            if (granted) {
+                return ProviderActionResult.success("首登奖励已发放")
+            }
+            // 没有 granted 也没有积分变化 = 之前已经领过（上游幂等，不报错）
+            ProviderActionResult(
+                ok = true,
+                message = "首登奖励已领取过" + if (after != null) "（余额 $after）" else "",
+                kind = "already",
+            )
+        } catch (e: Exception) {
+            ProviderActionResult.failure(e.message ?: "首登任务失败")
+        }
     }
 
     /**

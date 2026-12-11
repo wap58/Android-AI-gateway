@@ -56,6 +56,15 @@ const val ACTION_CHECKIN_DAILY = "checkin_daily"
 const val ACTION_TASKS = "tasks"
 
 /**
+ * 首登任务：领**桌面端登录奖励**（一次性，非每日）。
+ *
+ * 小浣熊用：注册后首次在官方桌面客户端登录，服务端会发 3000 积分。
+ * 这笔奖励必须带 `X-Client-Platform: desktop-windows` 头才会发放，
+ * 和每日签到（需阿里云验证码）是两条完全不同的链路，所以单独做一个按钮。
+ */
+const val ACTION_FIRST_LOGIN = "first_login"
+
+/**
  * 一个额度包/账本条目。
  *
  * 字段缺失一律用 0（金额类）或空串（文本类），不要编造。
