@@ -269,44 +269,29 @@ class CodeBuddyProvider(
         return when (action) {
             ACTION_CHECKIN -> {
                 val result = checkin(account)
-                // ★ 签到之外必须再点亮一次「今日活跃」，否则活跃地图永远断。
+                // ★ 签到之外顺带点亮「今日活跃」。
                 //
-                //   活跃地图/连登日历的判据是 `POST /v2/report` 的 `chat_request_send`
-                //   事件，**签到接口（daily-checkin）完全不产生这个事件**。之前自动签到
-                //   只跑 checkin，于是连续签到天数一直是 1 天（用户截图：11 月只点亮了
-                //   零星几天，7/14/28 档位全部兑不了）。
+                //   活跃地图（连登日历）的判据是 `POST /v2/report` 的 chat_request_send，
+                //   签到接口本身不产生该事件；不补这一步连登日历会是空的。
                 //
-                //   这里只做「上报 + 回读自检」这一小步（约 15 秒），完整的成长链
-                //   （任务中心事件链、领养、补签、兑奖、旅行）仍由 ACTION_TASKS 负责——
-                //   那套要跑好几分钟，不该压在自动签到里。
-                //   上报本身幂等 + 内存日锁，重复触发不会重复轰炸。
-                if (!result.ok || credential == null) return result
-                val extra = ArrayList<String>()
-                val streak = runCatching { activeReport(credential, extra) }.getOrNull()
-
-                // ★★ 用「今天活跃格亮没亮」做最终裁决。
-                //
-                //   `daily-checkin` 回「今日已签到」时存在歧义：日期刚翻、上游还没重置
-                //   时它指的是**昨天**。若据此报成功，调度器会把今天记成已完成、全天
-                //   不再重试，用户就得每天手动补一次（2026-11-28 的真实故障）。
-                //
-                //   活跃格记的是**具体日期**，没有歧义。今天没亮就说明确实没签上，
-                //   必须报失败让调度器继续按退避重试——哪怕签到接口说自己成功了。
-                //   查不到判据（null）时保持原判定，不因诊断接口失败而误报失败。
-                val lit = runCatching { todayCellLit(credential) }.getOrNull()
-                if (lit == false) {
-                    extra.add("今日活跃格未点亮，判定为未签到成功，稍后重试")
-                    hooks.onLog("CodeBuddy 签到返回成功但今日活跃格未点亮（疑似上游未重置）")
-                    return ProviderActionResult.failure(
-                        (result.message + "；" + extra.joinToString("；")).trim('；'),
-                    )
+                //   ★★★ 但**绝不能让它影响签到的成败判定**（2026-12-09 修复）。
+                //   1.1.1/1.1.2 里这里做过两件多余的事，把签到弄坏了：
+                //     1) 用 todayCellLit() 回读活跃格，格子没亮就 `return failure(...)`
+                //        —— 签到接口明明成功了，却被改判成失败，日锁不写、记录记成失败；
+                //     2) 活跃格判据本身依赖 heatmap 接口，那个接口一抖就误判。
+                //   现在：签到成功与否**只看 checkin() 的返回值**；活跃上报纯属附加动作，
+                //   失败只记日志，绝不改变 result。
+                if (result.ok && credential != null) {
+                    val extra = ArrayList<String>()
+                    val streak = runCatching { activeReport(credential, extra) }.getOrNull()
+                    if (extra.isNotEmpty()) {
+                        return result.copy(
+                            message = result.message + "；" + extra.joinToString("；"),
+                            streak = streak?.toInt() ?: result.streak,
+                        )
+                    }
                 }
-
-                if (extra.isEmpty()) return result
-                return result.copy(
-                    message = result.message + "；" + extra.joinToString("；"),
-                    streak = streak?.toInt() ?: result.streak,
-                )
+                result
             }
             ACTION_TASKS -> growth(account)
             else -> ProviderActionResult.unsupported(action)
@@ -412,40 +397,6 @@ class CodeBuddyProvider(
         }
     }
 
-    /**
-     * 今天的活跃格是否已经点亮（**唯一**可靠的「今天签到了吗」判据）。
-     *
-     * ★ 为什么不能只看签到接口的返回
-     *
-     * 日期刚翻、上游还没重置时，`daily-checkin` 会回「今日已签到」——但那指的是昨天。
-     * 光看这句话无法区分，误判的代价是全天不再重试、用户必须每天手动补
-     * （2026-11-28 实测故障：streak 每天涨，但每天都要手动签）。
-     *
-     * 活跃格不一样：它记录的是**具体某个日期**有没有活动。今天的格子亮没亮，
-     * 是服务端对「今天」的真实记账，没有歧义。
-     *
-     * 返回三态：
-     *  - true  今天已点亮（含着昨天补签回来）
-     *  - false 今天确实还没点亮
-     *  - null  查不到判据（接口失败/没有今日格），调用方应保持原判定、不要据此报错
-     */
-    private fun todayCellLit(credential: Credential): Boolean? {
-        val base = chatBase(credential)
-        val headers = billingHeaders(credential)
-        val (hs, hb) = getJson("$base/activity/growth/heatmap", headers)
-        if (hs !in 200..299) return null
-        val obj = jsonOf(hb)?.let { dataOrRoot(it) } ?: return null
-        val cells = obj.getAsJsonArray("cells") ?: return null
-        val today = shanghaiDateKey(nowMillis())
-        for (el in cells) {
-            val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-            val ds = o.str("date").take(10)
-            if (ds != today) continue
-            val score = o.longOrNull("score") ?: 0L
-            return score > 0L
-        }
-        return null
-    }
 
     /** 活跃上报的日锁：key = uid，value = 已上报的上海日期。 */
     private val activeReportedOn = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1257,11 +1208,54 @@ class CodeBuddyProvider(
                     failure("签到", endpoint(credential), "${billingBase(credential)}$PATH_CHECKIN", status, text),
                 )
             }
-            if (code == 0L) return ProviderActionResult.success("签到成功")
+            // ★★ 解析签到奖励。
+            //
+            //   上游 `daily-checkin` 在成功时会在响应里带回本次到账的积分
+            //   （用户实测电脑端点一下就到账 100 分，说明奖励是随这个接口一起发的）。
+            //   旧实现直接 `return success("签到成功")` 把整条响应丢掉了，
+            //   于是：
+            //     - `amount` 恒为 0，界面永远显示「+0」，看起来像没签到；
+            //     - 签到记录里也看不出到底给了多少，无法核对是否到账。
+            //
+            //   这里只做**读取**，不改任何判定语义：签到成功与否仍由 code 决定，
+            //   奖励数字只是补充信息（拿不到就是 0，不影响成功判定）。
+            if (code == 0L) {
+                val reward = extractCheckinReward(text)
+                return ProviderActionResult.success(
+                    if (reward > 0) "签到成功 +$reward 积分" else "签到成功",
+                ).copy(amount = reward, kind = "claimed")
+            }
             ProviderActionResult.failure(message.ifEmpty { "签到失败（code=$code）" })
         } catch (e: Exception) {
             ProviderActionResult.failure(e.message ?: "签到失败")
         }
+    }
+
+    /**
+     * 从签到响应里取本次到账的积分。
+     *
+     * 上游的字段名在不同版本里出现过 `credit` / `reward_credit` / `amount` / `points`，
+     * 且可能在 `data` 里也可能在根上；逐个试，取第一个正数。
+     * 全部拿不到就返回 0——**不能因为读不到奖励数字就把签到判成失败**。
+     */
+    private fun extractCheckinReward(body: String): Long {
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return 0L
+        val candidates = listOf(root, root.objOrNull("data") ?: root)
+        for (obj in candidates) {
+            for (key in REWARD_KEYS) {
+                val v = obj.get(key)?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+                if (v > 0) return v
+            }
+            // 有些版本把奖励包在 reward / detail 子对象里
+            for (wrap in listOf("reward", "detail", "result")) {
+                val sub = obj.objOrNull(wrap) ?: continue
+                for (key in REWARD_KEYS) {
+                    val v = sub.get(key)?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+                    if (v > 0) return v
+                }
+            }
+        }
+        return 0L
     }
 
     // ------------------------------------------------------------------ 凭证
@@ -2030,6 +2024,14 @@ class CodeBuddyProvider(
         internal fun modelsPath(region: String): String = endpointOf(region).modelsPath
         const val PATH_USER_RESOURCE = "/v2/billing/meter/get-user-resource"
         const val PATH_CHECKIN = "/v2/billing/meter/daily-checkin"
+
+        /**
+         * 签到响应里可能装「本次到账积分」的字段名。
+         *
+         * 上游不同版本用过不同叫法，且可能在 data 或 reward 子对象里。
+         * 逐个试，拿不到就当 0（不影响签到成功判定）。
+         */
+        private val REWARD_KEYS = listOf("credit", "credits", "reward_credit", "amount", "points", "score")
 
         /** 成长中心：任务、Buddy 旅行、盲盒都在这个前缀下。 */
         const val PATH_GROWTH = "/v2/activity/growth"

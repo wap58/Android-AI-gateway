@@ -22,6 +22,7 @@ import dev.aigw.core.provider.PointsBill
 import dev.aigw.core.provider.PointsBillListView
 import dev.aigw.core.provider.ProviderCapability
 import dev.aigw.core.provider.ProviderHooks
+import dev.aigw.core.provider.WebViewClaimResult
 import dev.aigw.core.provider.ProviderModelCatalogView
 import dev.aigw.core.provider.ProviderRegistry
 import dev.aigw.core.provider.QuotaPack
@@ -342,7 +343,19 @@ class GatewayEngine(
         },
         onLog = { log(it) },
         onVerbose = { tag, text -> logVerbose(tag, text) },
+        // 网页领取（阿里云验证码）由宿主实现；CLI/测试环境保持默认（不支持）
+        onWebViewClaim = { providerId, uid, token -> webViewClaimImpl(providerId, uid, token) },
     )
+
+    /**
+     * 网页领取的实现，由宿主（app 层）注入。
+     *
+     * core 层不能启动 Activity，所以默认实现直接返回「不支持」。
+     * 小浣熊的每日积分领取需要它（阿里云验证码的 deviceToken 只能在
+     * 真实 WebView 里由 SDK 生成）。
+     */
+    var webViewClaimImpl: (providerId: String, uid: String, token: String) -> WebViewClaimResult =
+        { _, _, _ -> WebViewClaimResult(false, "当前环境不支持网页领取") }
 
     /** 账号池发生变化（登录成功、导入等）时回调，供 UI 刷新。 */
     var onAccountsChanged: (() -> Unit)? = null

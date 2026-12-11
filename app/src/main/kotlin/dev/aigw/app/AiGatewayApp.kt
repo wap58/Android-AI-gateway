@@ -44,6 +44,11 @@ class AiGatewayApp : Application() {
             asyncCallLogWrites = true,
         )
         engine = created
+        // 网页领取实现：小浣熊的每日积分需要阿里云验证码（deviceToken 只能由
+        // 真实 WebView 里的 SDK 采集生成），所以把「开页面 + 跑 JS」接到 app 层。
+        created.webViewClaimImpl = { providerId, uid, token ->
+            dev.aigw.app.ui.login.RaccoonClaim2.claim(this, token)
+        }
         // 「隐藏多任务」保活：应用真正退到后台时把自己从最近任务列表移除。
         // 开关实时读取，用户改了立即生效，无需重新注册。
         // 「后台 1 分钟自动开启」：退到后台满 1 分钟且网关没在跑时自动拉起（开关可控）

@@ -78,6 +78,8 @@ class GatewayHttpServer(
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/campaign" -> dbgCampaign(session)
                 // 临时：看连续签到与补签卡状态
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/streak" -> dbgStreak(session)
+                // 临时诊断：小浣熊新签到机制（阿里云验证码）的 prepare/claim 探测
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/raccoon-claim" -> dbgRaccoonClaim(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/credits" || uri == "/credits" || uri == "/v1/v1/credits" -> credits(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/healthz" ->
                     NanoHTTPD.newFixedLengthResponse(SimpleStatus(200, "OK"), "text/plain; charset=utf-8", "ok")
@@ -141,6 +143,49 @@ class GatewayHttpServer(
     }
 
     /** 临时诊断：GET /v1/dbg/streak?provider=codebuddy&uid=xxx */
+    /**
+     * 临时诊断：小浣熊签到新机制探测。
+     *
+     * 2026-12-10 起上游把每日签到改成两步 + 阿里云无痕验证码：
+     *   ① POST /api/web/points/v2/daily-claim/prepare  → claim_token
+     *   ② POST /api/web/points/v2/daily-claim {claim_token, captcha_param}
+     *
+     * 这个端点只做 ①，看纯 API 能不能拿到 token——拿得到说明还有免验证码路径，
+     * 拿不到（或回验证码错误）说明必须走 WebView。
+     */
+    private fun dbgRaccoonClaim(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!authorized(session)) return unauthorized(session)
+        val uid = session.parms["uid"].orEmpty()
+        val acc = engine.account("raccoon", uid) ?: return json(404, "{\"error\":\"no account\"}")
+        val provider = engine.registry.get("raccoon") ?: return json(404, "{\"error\":\"no provider\"}")
+        val out = com.google.gson.JsonObject()
+        runCatching {
+            val token = com.google.gson.JsonParser.parseString(acc.secret).asJsonObject
+                .get("accessToken")?.asString.orEmpty()
+            // ① prepare
+            val conn = (java.net.URL("https://xiaohuanxiong.com/api/web/points/v2/daily-claim/prepare")
+                .openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 20000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("X-Client-Platform", "web")
+                setRequestProperty("X-Raccoon-Language", "zh")
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+            }
+            conn.outputStream.use { it.write("{}".toByteArray()) }
+            val st = conn.responseCode
+            val txt = (if (st in 200..299) conn.inputStream else conn.errorStream)
+                ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
+            out.addProperty("prepareStatus", st)
+            out.addProperty("prepareBody", txt.take(800))
+            conn.disconnect()
+        }.onFailure { out.addProperty("error", it.message ?: it.javaClass.simpleName) }
+        return json(200, out.toString())
+    }
+
     private fun dbgStreak(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         if (!authorized(session)) return unauthorized(session)
         val provider = session.parms["provider"].orEmpty()

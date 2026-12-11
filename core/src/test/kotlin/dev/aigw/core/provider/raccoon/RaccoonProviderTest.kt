@@ -6,6 +6,8 @@ import com.sun.net.httpserver.HttpServer
 import dev.aigw.core.provider.ACTION_CHECKIN
 import dev.aigw.core.provider.ErrorKind
 import dev.aigw.core.provider.ProviderAccount
+import dev.aigw.core.provider.ProviderHooks
+import dev.aigw.core.provider.WebViewClaimResult
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
@@ -311,15 +313,25 @@ class RaccoonProviderTest {
      * 这里验证：请求 setting_info 后，若余额涨了，就报「+N 积分」。
      */
     @Test
-    fun `请求 setting_info 触发发放并汇报积分`() {
+    fun `网页领取成功时汇报积分`() {
+        // 2026-12-09 起上游改为「手动领取 + 阿里云验证码」，
+        // 领取动作委托给宿主 WebView（ProviderHooks.onWebViewClaim）。
+        // 这里注入一个假的实现，验证 provider 能正确汇报结果。
+        val hooks = ProviderHooks(
+            onWebViewClaim = { _, _, token ->
+                assertTrue(token.isNotEmpty(), "应把小浣熊 token 传给 WebView，实际为空")
+                WebViewClaimResult(true, "领取成功", 300L)
+            },
+        )
         withUpstreamRoutes(
-            SETTING_INFO_PATH to """{"code":0,"data":{"available_points":6796,"point_grant_popups":[{"points":300,"source":"daily_grant"}]}}""",
-            BALANCE_PATH to """{"code":0,"data":{"points":6496}}""",
+            BALANCE_PATH to """{"code":0,"data":{"available_points":6796}}""",
         ) { base ->
-            val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
+            val result = RaccoonProvider(hooks = hooks, host = base)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
             assertTrue(result.ok, result.message)
-            assertTrue(result.amount > 0, "应识别到发放了积分：${result.message}")
+            assertEquals(300L, result.amount, result.message)
             assertEquals("claimed", result.kind, result.message)
+            assertTrue(result.message.contains("300"), result.message)
         }
     }
 
@@ -328,18 +340,37 @@ class RaccoonProviderTest {
      * 必须报「今日已领取」，不能报成签到成功。
      */
     @Test
-    fun `今日已领取时不报成签到成功`() {
+    fun `今日已领取时标为 already`() {
+        val hooks = ProviderHooks(
+            onWebViewClaim = { _, _, _ -> WebViewClaimResult(true, "今日已领取", 0L) },
+        )
         withUpstreamRoutes(
-            SETTING_INFO_PATH to """{"code":0,"data":{"available_points":6496,"point_grant_popups":[]}}""",
-            BALANCE_PATH to """{"code":0,"data":{"points":6496}}""",
+            BALANCE_PATH to """{"code":0,"data":{"available_points":6496}}""",
         ) { base ->
-            val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
+            val result = RaccoonProvider(hooks = hooks, host = base)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
             assertTrue(result.ok, result.message)
             assertEquals("already", result.kind, "今日已领取应标为 already：${result.message}")
-            assertFalse(
-                result.message.contains("领取成功"),
-                "没实际加分不能报成功：${result.message}",
-            )
+            assertFalse(result.message.contains("+300"), "没实际加分不能报 +300")
+        }
+    }
+
+    /**
+     * WebView 环境不可用（CLI / 测试机没有悬浮窗权限）时必须**如实报失败**，
+     * 不能假装成功——这正是 2026-12-09 之前的 bug（假报成功但积分不涨）。
+     */
+    @Test
+    fun `网页领取不可用时报失败而不是假成功`() {
+        val hooks = ProviderHooks(
+            onWebViewClaim = { _, _, _ -> WebViewClaimResult(false, "当前环境不支持网页领取") },
+        )
+        withUpstreamRoutes(
+            BALANCE_PATH to """{"code":0,"data":{"available_points":6496}}""",
+        ) { base ->
+            val result = RaccoonProvider(hooks = hooks, host = base)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertFalse(result.ok, "不能假报成功：${result.message}")
+            assertTrue(result.message.contains("手动领取"), result.message)
         }
     }
 

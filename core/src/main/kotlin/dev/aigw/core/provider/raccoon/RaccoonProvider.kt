@@ -431,96 +431,44 @@ class RaccoonProvider(
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
         return try {
-            // ★★ 上游的每日 300 积分不是「点按钮发奖」，而是**服务端在处理
-            //   setting_info 请求时顺带记账发放**，结果随响应的
-            //   `point_grant_popups` 字段回传。所以"签到"= 请求一次 setting_info。
+            // ★★ 2026-12-09 起上游改了签到机制：**不再自动发放，改为手动领取**
+            //   并且要过阿里云验证码。旧逻辑（请求 setting_info 顺带发放）已失效，
+            //   它会返回「成功」但积分一分不涨——就是用户看到的「签到失败」。
             //
-            //   证据（抓包 + 账单 + 前端 bundle 三路交叉）：
-            //   - 账单里 daily_grant 记录的 created_at 落在 setting_info 请求窗口内
-            //   - 前端唯一读 point_grant_popups 的地方就是 setting_info 的回调
-            //   - user_info / points/v1/balance 都不含该字段
-            val before = balanceOf(credential)
-            // ★ 上游现在是「每天首次访问就自动发 300 积分」（网页弹窗提示），
-            //   不是点按钮发奖。所以这里试两条路径：
-            //   1. 网页版的每日发放接口（现在的实际入口）
-            //   2. 老的桌面端 grant 接口（保留，可能仍然有效）
-            var lastMessage = ""
-            // (路径, 附加头, 是否 GET)。setting_info 是 GET，用 POST 会被上游拒。
-            for ((path, extra, isGet) in listOf(
-                // 网页版：GET setting_info 即触发当日发放
-                Triple(PATH_SETTING_INFO, emptyMap<String, String>(), true),
-                // 兜底：老的桌面端 grant 接口（POST）
-                Triple(PATH_GRANT, desktopHeaders(), false),
-            )) {
-                val (status, text) = if (isGet) {
-                    getJson("$host$path", jsonHeaders(credential) + extra)
-                } else {
-                    postJson("$host$path", "{}", jsonHeaders(credential) + extra)
-                }
-                if (status !in 200..299) {
-                    lastMessage = extractMessage(text).ifEmpty { "HTTP $status" }
-                    continue
-                }
-                val data = runCatching {
-                    JsonParser.parseString(text).asJsonObject.objOrNull("data")
-                }.getOrNull()
-                val granted = data?.boolOrNull("granted") == true
-                // setting_info 触发的发放：看点名的 point_grant_popups 数组
-                val popups = data?.arrayOrNull("point_grant_popups")
-                val popupPoints = popups?.sumOf { el ->
-                    val o = runCatching { el.asJsonObject }.getOrNull()
-                    o?.longOrNull("points") ?: o?.longOrNull("amount") ?: 0L
-                } ?: 0L
-                // setting_info 也直接回传当前余额
-                val serverBalance = data?.longOrNull("available_points")
-                val points = maxOf(
-                    popupPoints,
-                    data?.objOrNull("popup")?.firstLong("points")
-                        ?: data?.firstLong("points")
-                        ?: data?.firstLong("points_added")
-                        ?: 0L,
+            //   新流程（实测于 2026-12-10）：
+            //     ① POST /api/web/points/v2/daily-claim/prepare → claim_token
+            //     ② 阿里云 SDK 生成 captcha_param（deviceToken 需真实浏览器环境）
+            //     ③ POST /api/web/points/v2/daily-claim {claim_token, captcha_param}
+            //
+            //   ②的 deviceToken 是 433 字符的设备指纹，纯 HTTP 造不出来，
+            //   所以委托给宿主用 WebView 跑（见 ProviderHooks.onWebViewClaim）。
+            //
+            //   关键技巧：**手机 UA 下阿里云走无痕验证，自动通过**；
+            //   桌面 UA 会被判 SLIDING（必须人工拖滑块）。这一条是实测出来的。
+            val webResult = hooks.onWebViewClaim(ID, credential.userId, credential.accessToken)
+            if (webResult.ok && webResult.points > 0) {
+                val after = balanceOf(credential)
+                return ProviderActionResult(
+                    ok = true,
+                    message = "领取成功，+${webResult.points} 积分" +
+                        if (after != null) "（余额 $after）" else "",
+                    amount = webResult.points,
+                    total = after ?: 0L,
+                    kind = "claimed",
                 )
-                val message = extractMessage(text)
-
-                // 真实判据：优先用 setting_info 直接回传的余额，没有再单独查
-                val after = serverBalance ?: balanceOf(credential)
-                val delta = if (before != null && after != null) after - before else 0L
-                if (delta > 0) {
-                    return ProviderActionResult(
-                        ok = true,
-                        message = "领取成功，+$delta 积分（余额 $after）",
-                        amount = delta,
-                        total = after ?: 0L,
-                        kind = "claimed",
-                    )
-                }
-
-                // 余额没涨：看响应里有没有给积分数（有些情况会直接返回数量）
-                if (points > 0) {
-                    return ProviderActionResult(
-                        ok = true,
-                        message = "领取成功，+$points 积分",
-                        amount = points,
-                        kind = "claimed",
-                    )
-                }
-
-                if (granted || message.isNotEmpty()) {
-                    lastMessage = friendlyCheckinResult(message).ifEmpty { "今日已领取" }
-                }
-                // 诊断：把原始响应带出来，便于判断「成功但 0 分」到底缺了什么
-                if (lastMessage.isEmpty()) {
-                    lastMessage = "原始响应：" + text.take(300)
-                }
             }
-            ProviderActionResult(
-                ok = true,
-                message = lastMessage.ifEmpty {
-                    "今日已领取（每日首次访问网页时自动发放）" +
-                        if (before != null) "，当前余额 $before" else ""
-                },
-                total = before ?: 0L,
-                kind = "already",
+            if (webResult.ok) {
+                // 成功但没涨分：已领过 / 今天没有了
+                return ProviderActionResult(
+                    ok = true,
+                    message = webResult.message.ifEmpty { "今日已领取" },
+                    kind = "already",
+                )
+            }
+            // WebView 也失败：如实报错，不再假成功
+            return ProviderActionResult.failure(
+                "小浣熊改为手动领取（需过阿里云验证码）：" +
+                    webResult.message.ifEmpty { "网页领取失败" },
             )
         } catch (e: Exception) {
             ProviderActionResult.failure(e.message ?: "领取失败")

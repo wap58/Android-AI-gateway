@@ -63,6 +63,8 @@
             android:label="登录"
             android:windowSoftInputMode="adjustResize" />
 
+
+
         <service
             android:name=".service.GatewayService"
             android:exported="false"

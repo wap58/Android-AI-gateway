@@ -10,4 +10,22 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
     </style>
+
+    <!--
+      完全透明的主题：给「看不见但要真实渲染」的 WebView 页面用。
+
+      小浣熊积分领取需要阿里云验证码 SDK 采集设备指纹，而 SDK 会检查窗口
+      尺寸与可见性 —— 屏幕外或 1×1 的窗口会被判为异常环境，下发的参数无效。
+      所以窗口必须是正常全屏的，只是内容全透明，用户察觉不到。
+    -->
+    <style name="Theme.Transparent" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>
