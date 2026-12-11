@@ -138,8 +138,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 退到后台时强制摘掉遗留的页面悬浮窗。
+     *
+     * 页面任务（小浣熊 / 豆包签到）跑在透明悬浮窗里。正常流程会自己摘，
+     * 但进程被回收、主线程卡死、系统回收 Activity 等异常路径可能漏掉，
+     * 结果就是**退到桌面还能看见那个半透明页面**。这里做一道兜底：
+     * 只要天元鼎不在前台，就不该有任何残留窗口。
+     */
+    override fun onStop() {
+        runCatching { dev.aigw.app.ui.login.PageRunner.purgeAll("MainActivity onStop") }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         runCatching { unregisterReceiver(gatewayToggledReceiver) }
+        runCatching { dev.aigw.app.ui.login.PageRunner.purgeAll("MainActivity onDestroy") }
         viewModel = null
         super.onDestroy()
     }

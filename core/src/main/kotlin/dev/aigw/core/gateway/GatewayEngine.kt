@@ -22,6 +22,7 @@ import dev.aigw.core.provider.PointsBill
 import dev.aigw.core.provider.PointsBillListView
 import dev.aigw.core.provider.ProviderCapability
 import dev.aigw.core.provider.ProviderHooks
+import dev.aigw.core.provider.doubao.DoubaoCheckin
 import dev.aigw.core.provider.WebViewClaimResult
 import dev.aigw.core.provider.ProviderModelCatalogView
 import dev.aigw.core.provider.ProviderRegistry
@@ -386,6 +387,16 @@ class GatewayEngine(
     /** 签到历史记录（独立存储，不会被请求日志的环形缓冲冲掉）。 */
     val checkinLog: dev.aigw.core.usage.CheckinLogStore by lazy {
         dev.aigw.core.usage.CheckinLogStore(store)
+    }
+
+    /**
+     * 豆包签到账号（**不是 provider**）。
+     *
+     * 豆包没法做对话反代（设备指纹 + CSP nonce，纯 HTTP 过不去），
+     * 所以它不进账号池、不出现在模型路由里，只在任务中心以独立分组出现。
+     */
+    val doubaoAccounts: dev.aigw.core.provider.doubao.DoubaoAccountStore by lazy {
+        dev.aigw.core.provider.doubao.DoubaoAccountStore(store)
     }
 
     private val autoCheckin: dev.aigw.core.gateway.AutoCheckinScheduler by lazy {
@@ -1172,6 +1183,110 @@ class GatewayEngine(
      * [onProgress] 在每个账号完成后于后台线程回调（已完成数 / 刚完成的账号），供 UI 显示进度；
      * 回调里不要直接碰 UI，调用方自行切线程。
      */
+    /**
+     * 豆包签到日锁：uid → 已成功的自然日键。
+     *
+     * 落盘（不放内存）：App 重启后仍然记得「今天签过了」，
+     * 否则每次冷启动都会重新开页面白跑一轮。
+     */
+    private val doubaoCheckedDay: MutableMap<String, Int> by lazy {
+        val m = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        runCatching { store.read("doubao/checkin/last_day") }.getOrNull()
+            ?.let { raw ->
+                com.google.gson.JsonParser.parseString(raw).asJsonObject.entrySet().forEach { e ->
+                    runCatching { m[e.key] = e.value.asInt }.getOrNull()
+                }
+            }
+        m
+    }
+
+    private fun saveDoubaoCheckedDay() {
+        runCatching {
+            val o = com.google.gson.JsonObject()
+            doubaoCheckedDay.forEach { (k, v) -> o.addProperty(k, v) }
+            store.write("doubao/checkin/last_day", o.toString())
+        }
+    }
+
+    /**
+     * 豆包签到（单账号）。从任务中心调用。
+     *
+     * 与 provider 的签到不同：豆包没有 ProviderAccount，走独立的 [doubaoAccounts]。
+     * 结果写回存储，任务中心直接读。
+     */
+    /**
+     * 豆包签到（单账号）。从任务中心调用。
+     *
+     * @param force true = 忽略本地日锁，强制走一遍（「刷新额度」用）；
+     *              false = 今天已成功签过就直接跳过，不再开页面白跑（签到按钮用）。
+     */
+    fun doubaoCheckin(uid: String, force: Boolean = false): dev.aigw.core.provider.WebViewClaimResult {
+        val entry = doubaoAccounts.all().firstOrNull { it.uid == uid }
+            ?: return dev.aigw.core.provider.WebViewClaimResult(false, "豆包账号不存在")
+
+        // ★ 本地日锁：今天已经签成功过就跳过。
+        //   上游确实会回「今日已签到」，但为了得出这个结论要开一次页面、
+        //   加载 2~4 秒、跑一轮接口 —— 用户每天点一次签到，没必要每次都为
+        //   一句「今天签过了」付一次页面启动成本。
+        //   想强制校验真实状态时用 force=true（界面上的「刷新豆包额度」）。
+        val today = dev.aigw.core.usage.AutoCheckinPrefs.dayKeyOf(nowMillis())
+        if (!force && doubaoCheckedDay[uid] == today) {
+            return dev.aigw.core.provider.WebViewClaimResult(
+                true, "今日已签到", entry.points,
+            )
+        }
+
+        val result = runCatching {
+            webViewClaimImpl(DoubaoCheckin.ID, uid, entry.cookie)
+        }.getOrElse { e ->
+            dev.aigw.core.provider.WebViewClaimResult(
+                false, "签到异常：" + (e.message ?: e.javaClass.simpleName),
+            )
+        }
+        // 只有真的签到成功（claimed / already）才记日锁；失败不记，允许重试
+        if (result.ok) { doubaoCheckedDay[uid] = today; saveDoubaoCheckedDay() }
+        doubaoAccounts.updateResult(
+            uid = uid,
+            // points 表示「活动累计额度」：成功时用返回值；失败时保留旧值，
+            // 否则一次网络抖动会把已经读到的额度清成 0。
+            points = if (result.ok || result.points > 0) result.points else entry.points,
+            // 同理：失败不要把「今日已签到」覆盖成「查询失败」——
+            // 那会让用户以为今天没签上，而实际上早就签好了。
+            message = if (result.ok) result.message else entry.lastMessage.ifEmpty { result.message },
+            grantedAt = nowMillis(),
+        )
+        // 签到记录也落一条，和小浣熊等在同一个页面里可见
+        runCatching {
+            checkinLog.add(
+                providerId = DoubaoCheckin.ID,
+                account = entry.nickname.ifEmpty { uid },
+                ok = result.ok,
+                // 这里是「本次签到奖励」，不是累计额度；累计已写进 doubaoAccounts
+                amount = 0,
+                streak = 0,
+                total = result.points,
+                message = result.message,
+                kind = if (result.ok) {
+                    if (result.message.startsWith("签到成功")) "claimed" else "already"
+                } else "failed",
+            )
+        }
+        return result
+    }
+
+    /** 豆包还没有账号时，用 Cookie 登录态新增一条。 */
+    fun doubaoUpsert(uid: String, nickname: String, cookie: String): Boolean {
+        if (uid.isBlank() || !DoubaoCheckin.cookieUsable(cookie)) return false
+        doubaoAccounts.upsert(
+            dev.aigw.core.provider.doubao.DoubaoAccountStore.Entry(
+                uid = uid,
+                nickname = nickname,
+                cookie = cookie,
+            ),
+        )
+        return true
+    }
+
     fun performActionAll(
         targets: List<BatchTarget>,
         action: String,

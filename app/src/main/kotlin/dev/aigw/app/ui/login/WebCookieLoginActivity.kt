@@ -52,11 +52,25 @@ class WebCookieLoginActivity : ComponentActivity() {
     private var cookieHost: String = ""
     private var done = false
 
+    /** 调用方指定的 UA；为空则用桌面版（WPS 灵犀需要）。 */
+    private var userAgentOverride: String? = null
+
+    /**
+     * WebView 实际加载过的所有 host。
+     *
+     * ★ 为什么要记这个：登录态可能种在**平级子域**上，逐级上卷够不着。
+     *   豆包就是典型：登录流程会跳到 accounts.doubao.com / passport.doubao.com，
+     *   `sessionid` 就种在那里，而 cookieHost 是 www.doubao.com —— 上卷只能到
+     *   doubao.com，拿不到 accounts.doubao.com 的 cookie。
+     */
+    private val visitedHosts = LinkedHashSet<String>()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         targetCookie = intent.getStringExtra(EXTRA_COOKIE_NAME).orEmpty()
+        userAgentOverride = intent.getStringExtra(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
         cookieHost = intent.getStringExtra(EXTRA_COOKIE_HOST).orEmpty()
         intent.getStringExtra(EXTRA_SSO_URL)?.takeIf { it.isNotEmpty() }?.let { ssOSeedUrl = it }
         intent.getStringExtra(EXTRA_VERIFY_URL)?.takeIf { it.isNotEmpty() }?.let { verifyUrl = it }
@@ -138,18 +152,52 @@ class WebCookieLoginActivity : ComponentActivity() {
             settings.domStorageEnabled = true
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
-            // ★ 必须伪装成电脑浏览器。
-            //   手机版灵犀是「通用聊天 AI」，没有模型选择；只有电脑网页版/客户端
-            //   才是「灵犀专业版」，才有 plan_pro/plan_max 和那 8 个内置模型。
-            //   用手机 UA 登录，服务端就把会话识别成手机版，模型清单接口也就拿不到内容。
-            settings.userAgentString = DESKTOP_UA
+            // ★ UA 由调用方指定（EXTRA_USER_AGENT），默认仍是桌面版。
+            //
+            //   桌面 UA 是给 WPS 灵犀用的：手机版灵犀是「通用聊天 AI」，没有模型选择；
+            //   只有电脑网页版才是「灵犀专业版」，才有 plan_pro/plan_max 和 8 个内置模型。
+            //
+            //   但豆包登录相反：桌面 UA 下登录 SDK 会走依赖客户端签名的链路，
+            //   在 WebView 里提示 Network Error；手机 UA 才能正常发验证码。
+            //   所以这里不能让所有站点都吃同一个 UA。
+            settings.userAgentString = userAgentOverride ?: DESKTOP_UA
+            // ★ 豆包登录页用 fetch/XHR 直连接口，需要这几项：
+            //   - databaseEnabled / allowFileAccess：某些 SDK 会写本地库做设备标识
+            //   - mixedContentMode：登录链路可能混用 http 资源，默认会被拦成 Network Error
+            //   - setSupportMultipleWindows：扫码/一键登录会开新窗口
+            settings.databaseEnabled = true
+            settings.domStorageEnabled = true
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.setSupportMultipleWindows(false)
+            // 允许第三方 cookie：登录态常常写在跨域请求上
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onReceivedError(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+                error: android.webkit.WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    android.util.Log.w("CookieLogin", "loadError: ${error?.errorCode} ${error?.description} @ ${request.url}")
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                // 记录重定向经过的每一跳：登录流程会跳到 accounts./passport. 等子域，
+                // 那些域上的 cookie 才是真正的登录态。
+                rememberHost(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                rememberHost(url)
                 probeCount = 0
                 // 首页的登录入口在侧边栏底部，手机上要滑很久才能点到。
                 // 这里自动找一下「登录」按钮并点它，省掉手动找的步骤。
@@ -342,6 +390,12 @@ class WebCookieLoginActivity : ComponentActivity() {
     }
 
     /** 候选 host：cookie 可能挂在子域、父域或 SSO 域上。 */
+    /** 记下访问过的 host，供 cookie 收集用。 */
+    private fun rememberHost(url: String?) {
+        val host = runCatching { java.net.URI(url.orEmpty()).host }.getOrNull() ?: return
+        if (host.isNotEmpty()) visitedHosts.add(host.lowercase())
+    }
+
     private fun candidateHosts(): List<String> {
         val base = cookieHost.trim().removePrefix(".")
         val parts = base.split(".")
@@ -359,6 +413,15 @@ class WebCookieLoginActivity : ComponentActivity() {
         hosts += listOf(base, ".$base")
         rolled.forEach { hosts += listOf(it, ".$it") }
         hosts += listOf("account.kdocs.cn", ".kdocs.cn")
+        // ★ 实际访问过的域名（含其父域），覆盖登录跳转到的平级子域
+        visitedHosts.forEach { h ->
+            hosts += listOf(h, ".$h")
+            val ps = h.split(".")
+            for (i in 1 until ps.size - 1) {
+                val parent = ps.drop(i).joinToString(".")
+                hosts += listOf(parent, ".$parent")
+            }
+        }
         return hosts.filter { it.isNotEmpty() && it != "." }.distinct()
     }
 
@@ -464,8 +527,21 @@ class WebCookieLoginActivity : ComponentActivity() {
     }
 
     private fun finishWith(cookieValue: String?) {
-        val (kdocs, wps) = collectByDomain()
-        finishWithBoth(toCookieHeader(kdocs), toCookieHeader(wps))
+        // ★ 主路径用 collectCookies()：它按「访问过的所有域名 + 逐级上卷」收集，
+        //   能覆盖登录跳转到的平级子域（豆包的 sessionid 在 accounts.doubao.com）。
+        //
+        //   collectByDomain() 是 WPS 专用的两域拆分（kdocs / wps.cn），
+        //   对非 WPS 站点两份都为空，会把登录态整个丢掉 —— 之前豆包登录成功
+        //   却没账号，就是这里返回了空字符串。
+        val all = collectCookies()
+        val primary = if (cookieValue?.isNotEmpty() == true) cookieValue else toCookieHeader(all)
+        // WPS 仍需那份拆分做备用；其它站点它自然为空，不传即可
+        val (kdocs, wps) = runCatching { collectByDomain() }
+            .getOrDefault(emptyMap<String, String>() to emptyMap<String, String>())
+        finishWithBoth(
+            primary = primary,
+            secondary = toCookieHeader(wps).ifEmpty { toCookieHeader(kdocs) },
+        )
     }
 
     /** 把两份凭证都交回去：主用 kdocs（对话专业版），备用 wps.cn（业务接口）。 */
@@ -514,6 +590,9 @@ class WebCookieLoginActivity : ComponentActivity() {
         const val EXTRA_CLEAR_FIRST = "clear_first"
         const val EXTRA_SSO_URL = "sso_url"
         const val EXTRA_VERIFY_URL = "verify_url"
+
+        /** 覆盖 WebView 的 UA。豆包登录必须用手机 UA（桌面 UA 下发验证码会 Network Error）。 */
+        const val EXTRA_USER_AGENT = "user_agent"
 
         private const val MAX_PROBES = 8
 

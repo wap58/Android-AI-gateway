@@ -308,6 +308,8 @@ data class AppUiState(
     val calls: List<CallRecord> = emptyList(),
     /** 签到历史记录（最新在前）。 */
     val checkinRecords: List<dev.aigw.core.usage.CheckinRecord> = emptyList(),
+    /** 豆包签到账号（不是 provider，只出现在任务中心）。 */
+    val doubaoAccounts: List<dev.aigw.core.provider.doubao.DoubaoAccountStore.Entry> = emptyList(),
     /** 已拿到登录票据、等用户选浏览器。非空时界面弹选择框。 */
     val pendingLogin: PendingLogin? = null,
     /** 存储中的记录条数（含未载入内存的）。 */
@@ -588,6 +590,7 @@ class AppViewModel(
                 customProviders = snapshot.customProviders,
                 calls = snapshot.calls,
                 checkinRecords = engine.checkinLog.all(),
+                doubaoAccounts = engine.doubaoAccounts.all(),
                 logs = snapshot.logs,
                 settings = snapshot.settings,
                 proxy = snapshot.proxy,
@@ -1612,6 +1615,77 @@ class AppViewModel(
             .map { BatchTarget(it.providerId, it.uid) }
         if (targets.isEmpty()) throw IllegalStateException("还没有支持签到的账号")
         engine.performActionAll(targets, ACTION_CHECKIN, onProgress = onProgress)
+    }
+
+    /**
+     * 豆包签到（独立于 provider 体系）。
+     *
+     * 豆包不能做对话反代，所以不在账号池里；它的签到单独跑，结果同样写进签到记录。
+     * 多账号由 PageRunner 的串行锁保证不互相踩 cookie。
+     */
+    fun doubaoCheckinAll() = runBatch("豆包签到") { onProgress ->
+        val list = engine.doubaoAccounts.all()
+        if (list.isEmpty()) throw IllegalStateException("还没有豆包账号，先在任务中心添加")
+        val results = ArrayList<BatchActionResult>()
+        var done = 0
+        for (entry in list) {
+            val r = engine.doubaoCheckin(entry.uid)
+            results.add(
+                BatchActionResult(
+                    providerId = dev.aigw.core.provider.doubao.DoubaoCheckin.ID,
+                    uid = entry.uid,
+                    nickname = entry.nickname.ifEmpty { entry.uid },
+                    ok = r.ok,
+                    message = r.message,
+                ),
+            )
+            done++
+            onProgress(BatchProgress(done, list.size, "豆包", entry.uid, entry.nickname))
+        }
+        refresh()
+        results
+    }
+
+    /**
+     * 只刷新豆包额度，不做签到。
+     *
+     * 复用签到脚本里的查询分支（脚本会先查状态，已签就直接返回累计额度），
+     * 所以这里等价于「跑一次签到流程」，只是语义上叫刷新。
+     */
+    fun doubaoRefreshAll() = runBatch("刷新豆包额度") { onProgress ->
+        val list = engine.doubaoAccounts.all()
+        if (list.isEmpty()) throw IllegalStateException("还没有豆包账号")
+        val results = ArrayList<BatchActionResult>()
+        var done = 0
+        for (entry in list) {
+            // force=true：刷新额度就是要看上游真实状态，不能吃本地日锁
+            val r = engine.doubaoCheckin(entry.uid, force = true)
+            results.add(
+                BatchActionResult(
+                    providerId = dev.aigw.core.provider.doubao.DoubaoCheckin.ID,
+                    uid = entry.uid,
+                    nickname = entry.nickname.ifEmpty { entry.uid },
+                    ok = r.ok,
+                    message = if (r.ok) "额度 ${r.points}" else r.message,
+                ),
+            )
+            done++
+            onProgress(BatchProgress(done, list.size, "豆包", entry.uid, entry.nickname))
+        }
+        refresh()
+        results
+    }
+
+    /** 保存豆包登录态（Cookie）。 */
+    fun addDoubaoAccount(uid: String, nickname: String, cookie: String): Boolean {
+        val ok = engine.doubaoUpsert(uid, nickname, cookie)
+        if (ok) refresh()
+        return ok
+    }
+
+    fun removeDoubaoAccount(uid: String) {
+        engine.doubaoAccounts.remove(uid)
+        refresh()
     }
 
     /**
