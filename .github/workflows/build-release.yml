@@ -116,6 +116,39 @@ jobs:
       - name: 固定文件名（给测试通道用稳定直链）
         run: cp "tianyuanding-${{ steps.version.outputs.version }}.apk" tianyuanding-ci.apk
 
+      # 生成变更日志：**只列本版改动**，不带任何历史。
+      #
+      # 之前这里只有 commit hash + Actions 链接，用户完全看不出改了什么。
+      #
+      # 口径：只看本次构建对应的提交（HEAD），列出它在 app/core 下的
+      # 提交标题。用 HEAD~1..HEAD 而不是累积区间，保证不会把老改动带进来。
+      #
+      # 为什么要限制在「一个提交」：CI 每次构建都对应一次 push，
+      # 一次 push 就是一次发布意图。把区间拉长只会让日志变成历史堆积。
+      - name: 生成变更日志
+        id: changes
+        run: |
+          # CI 构建前会先提交一次 "ci: 构建号 N"，所以 HEAD 通常是那个提交。
+          # 真正的代码改动在它之前。这里跳过所有 ci: 开头的提交，
+          # 找到最近的「实际代码改动」——但**只取一条**，不带历史。
+          LOG=$(git log -15 --no-merges --pretty='- %s' -- app core \
+            | grep -v '^- ci: ' | head -n 1)
+          if [ -z "$LOG" ]; then LOG="- 无代码改动（仅构建相关变更）"; fi
+          echo "本版改动：$LOG"
+
+          {
+            echo "body<<CHANGES_EOF"
+            echo "## 本版改动"
+            echo ""
+            echo "$LOG"
+            echo ""
+            echo "---"
+            echo ""
+            echo "**这是 CI 自动构建的测试版**，未经人工验证，可能有问题。"
+            echo "要稳定使用请切回「公开版」通道。"
+            echo "CHANGES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: 更新测试通道（覆盖发布到 ci-latest）
         uses: softprops/action-gh-release@v2
         with:
@@ -126,11 +159,5 @@ jobs:
           prerelease: true
           # 不参与"最新版本"评选，避免和正式版的 latest 抢位置
           make_latest: 'false'
-          body: |
-            CI 测试版 · v${{ steps.version.outputs.version }}
-
-            构建自 `${{ github.sha }}`（main 分支）。
-            运行：[#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
-
-            > 该包由 CI 自动产出，未经过人工验证，可能带问题。要稳定请切回「公开版」通道。
+          body: ${{ steps.changes.outputs.body }}
           files: tianyuanding-ci.apk
