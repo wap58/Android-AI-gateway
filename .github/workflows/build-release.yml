@@ -81,28 +81,29 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "基版本 $BASE → CI 版本 $VERSION"
           sed -i -E "s/^(\s*versionName\s*=\s*)\".*\"/\1\"$VERSION\"/" app/build.gradle.kts
-          # ★★ versionCode 规则（2026-12-14 用户定）：
-          #   **CI 版与正式版共用同一个 versionCode 序列，每次构建 +1。**
-          #   不再做 base + CI_NO 的叠加（那会把 CI 版推到正式版前面 10 号，
-          #   导致正式版反而装不上 / 看起来像降级）。
+          # ★★ versionCode 规则（2026-12-14 用户定，最终版）：
+          #   **唯一递增序列**。CI 与正式版共用，谁出新包谁 +1，并写回仓库。
+          #   不做 base + CI_NO 的叠加（那会让 CI 版永远比正式版大 10，
+          #   正式版发出来反而像是降级）。
           #
-          #   实现：versionCode 就是唯一的递增计数器。
-          #   CI 构建时 +1 并写回仓库（紧随其后的正式版从同一序列继续 +1）。
+          #   仓库里 versionCode = N 时：
+          #     CI 构建   → 产物用 N+1，写回仓库 → 序列变 N+1
+          #     正式版构建 → 产物用 N，**不写回**（发版前人工已 +1）
           BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           NEWCODE=$((BASE_CODE + 1))
           sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEWCODE/" app/build.gradle.kts
           echo "versionCode $BASE_CODE → $NEWCODE（唯一序列 +1）"
           grep -E '^\s*(versionCode|versionName)' app/build.gradle.kts
 
-      # 计数器改动要提交回仓库，否则下次构建又从旧值开始，ci 编号会重复。
-      # 只在 CI 号的提交里出现，不影响源码改动历史。
-      - name: 提交 CI 计数器
+      # ★ versionCode 也必须提交回仓库 —— 它就是唯一递增序列，
+      #   不写回的话下次构建还从旧值 +1，CI 版之间互相装不上（同 code）。
+      - name: 提交 CI 计数器与 versionCode
         run: |
           git config user.name "ci-bot"
           git config user.email "ci-bot@local"
-          git add .ci-build-number
-          git diff --cached --quiet || git commit -m "ci: 构建号 $(cat .ci-build-number)"
-          git push || echo "推送计数器失败（可能是并发构建），不影响本次产物"
+          git add .ci-build-number app/build.gradle.kts
+          git diff --cached --quiet || git commit -m "ci: 构建号 $(cat .ci-build-number) / vc $(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+          git push || echo "推送失败（可能是并发构建），不影响本次产物"
 
       - name: 打包 release
         run: gradle :app:assembleRelease --console=plain
