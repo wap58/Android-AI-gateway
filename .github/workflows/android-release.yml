@@ -65,6 +65,42 @@ jobs:
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
           echo "本次版本：$VERSION (vc$CODE)"
 
+      # ★★ 防降级闸门（2026-12-14 用户要求）：
+      #   本次 versionCode 必须**大于最近一次已发布 Release 的实际 code**。
+      #   否则 Android 拒绝安装（INSTALL_FAILED_VERSION_DOWNGRADE / -25），
+      #   没 root 的设备只能卸载重装，用户数据全丢。宁可构建失败也不要发装不上的包。
+      - name: 防降级检查（versionCode 必须递增）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NEW=${{ steps.version.outputs.code }}
+          REPO="${{ github.repository }}"
+          echo "本次 versionCode = $NEW"
+
+          # 已发布的最大 code：从最近 10 个正式 Release 的 body 里读
+          # 「(build N)」或发布时写入的 code 标记；没有就回落到 git 历史。
+          # 已发布的最大 code：读最近 10 个正式 Release 的 name/body 里标注的 vcN。
+          REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases?per_page=10" || echo '')
+          MAXPUB=$(echo "$REL" \
+            | grep -oE 'vc[0-9]+' | tr -d 'vc' | sort -n | tail -1)
+          MAXPUB=${MAXPUB:-0}
+          echo "已发布最大 versionCode = $MAXPUB"
+
+          # 双重保险：再和上一个提交的 versionCode 比（防止 Release 里没记 code）
+          PREV_CODE=$(git show HEAD~1:app/build.gradle.kts 2>/dev/null \
+            | grep -E '^\s*versionCode\s*=' | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          echo "上一提交 versionCode = ${PREV_CODE:-未知}"
+
+          for BASE in "${MAXPUB:-0}" "${PREV_CODE:-0}"; do
+            [ -z "$BASE" ] && continue
+            if [ "$NEW" -le "$BASE" ]; then
+              echo "::error::versionCode 未递增（本次 $NEW <= 已有 $BASE）。这会让已装设备无法覆盖安装（只能卸载重装、数据丢失）。请先提高 versionCode。"
+              exit 1
+            fi
+          done
+          echo "✓ 防降级检查通过（$NEW > 已发布/上一提交）"
+
       - name: 打包 release
         run: gradle :app:assembleRelease --console=plain
 
