@@ -178,14 +178,24 @@ object PageTasks {
           }
         });
         log('initAliyunCaptcha ok');
-        // ★ 让隐藏按钮获得焦点：无痕验证据此判断"真实可交互环境"
-        // ★ 400ms 后聚焦并**主动点击**：无痕验证由按钮点击触发，
-        //   只 focus 不点，回调永远不会来。
-        setTimeout(function(){
+
+        /**
+         * 点一次按钮，并检查 3 秒内有没有回调。
+         *
+         * ★ 实测：同一环境同一账号，回调有时 74ms 就来、有时永远不来。
+         *   阿里云无痕验证会在 SDK 初始化瞬间就开始打分，**首次点击可能被丢弃**。
+         *   助手只点一次就放弃；这里在一次任务内最多试 3 轮，
+         *   每轮重新聚焦 + 点击（不重建 SDK 实例，避免再次触发风控）。
+         */
+        var tryRound = 0;
+        function tapOnce() {
+          if (got) return;
+          if (tryRound >= 3) { done(false, '验证码未通过（3 轮点击均无回调）', 0); return; }
+          tryRound++;
           try {
             b.tabIndex = 0;
             b.focus();
-            log('btn focused');
+            log('tap round ' + tryRound + ' focused');
             var r = b.getBoundingClientRect();
             var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
             ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){
@@ -197,9 +207,17 @@ object PageTasks {
               } catch(e) {}
             });
             try { b.click(); } catch(e) {}
-            log('btn clicked');
-          } catch(e) { log('btn err: ' + e); }
-        }, 400);
+            log('tap round ' + tryRound + ' clicked');
+          } catch(e) { log('tap err: ' + e); }
+          // 3 秒内没回调 → 换一轮
+          setTimeout(function(){
+            if (got) return;
+            log('round ' + tryRound + ' no callback, retry');
+            tapOnce();
+          }, 3000);
+        }
+
+        setTimeout(tapOnce, 400);
       } catch(e) {
         done(false, '验证码初始化失败：' + e, 0);
       }
@@ -216,10 +234,10 @@ object PageTasks {
       document.head.appendChild(sc);
     }
 
-    // 助手用 30 秒兜底；这里留 20 秒
+    // 兜底：3 轮点击（每轮 3 秒）+ SDK 加载，25 秒足够；超过就是真异常。
     setTimeout(function(){
-      if (!got) done(false, '验证码未通过（20 秒）', 0);
-    }, 20000);
+      if (!got) done(false, '验证码未通过（25 秒兜底）', 0);
+    }, 25000);
   }
 
   readBalance().then(function(b){ baseBalance = b || 0; log('base=' + baseBalance); });

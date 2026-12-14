@@ -243,21 +243,33 @@ object PageRunner {
                     cm.setAcceptThirdPartyCookies(wv, true)
 
                     if (spec.clearOthers) {
-                        // ★ 彻底清空，不能只清主域。
-                        //   CookieManager 是进程级单例，登录态可能落在 www./accounts./passport.
-                        //   等多个子域上；只清 cookieHost 会残留上一个账号的 sessionid，
-                        //   下一个账号就带着别人的登录态发请求 —— 表现为「第二个号签到失败」。
+                        // ★ 只清**账号态** cookie，保留设备指纹相关的那些。
                         //
-                        //   用 removeAllCookies + 同步等待，保证清干净再注入新的。
-                        val cleared = java.util.concurrent.CountDownLatch(1)
-                        cm.removeAllCookies { cleared.countDown() }
-                        cleared.await(3, TimeUnit.SECONDS)
+                        //   之前用 removeAllCookies + clearCache(true)，等于每次都伪造一台
+                        //   「全新设备」访问 —— 阿里云无痕验证按设备/环境风险打分，
+                        //   陌生设备频繁初始化验证码会被判高风险，captchaVerifyCallback
+                        //   永远不回调（日志表现：clicked 之后 20 秒无 captcha_param）。
+                        //
+                        //   实测规律：同一台设备隔几分钟再试能过，说明是「环境太新」。
+                        //   所以保留设备类 cookie（ttwid / s_v_web_id / 各类 _did / _session），
+                        //   只删登录态，让阿里云认得出这是同一台设备。
+                        val hostUrl = spec.cookieHost.trimEnd('/')
+                        val keepPattern = Regex(
+                            "(ttwid|s_v_web_id|_did|msToken|odin_tt|passport_csrf|" +
+                                "qhclickid|__ac_|_ga|_gid|tt_scid|bytedance)",
+                            RegexOption.IGNORE_CASE,
+                        )
+                        val ro = cm.getCookie(hostUrl) ?: ""
+                        ro.split(";").map { it.trim() }.filter { it.contains("=") }.forEach { kv ->
+                            val name = kv.substringBefore("=")
+                            if (!keepPattern.containsMatchIn(name)) {
+                                cm.setCookie(hostUrl, "$name=; Max-Age=0; Path=/")
+                            }
+                        }
                         cm.flush()
-                        wv.clearCache(true)
-                        // ★ 不能清 WebStorage / formData：
-                        //   阿里云验证码 SDK 把初始化数据存在 localStorage，
-                        //   清掉后 initAliyunCaptcha 直接失效（"页面未加载验证码 SDK"）。
-                        fileLog("[${spec.tag}] cookies cleared")
+                        // 不清 clearCache：页面资源缓存留着，页面加载更快、环境更连续。
+                        // （WebStorage 更不能清 —— 验证码 SDK 的初始化数据在里面。）
+                        fileLog("[${spec.tag}] account cookies cleared (device kept)")
                     }
 
                     spec.cookies.split(";").forEach { part ->
