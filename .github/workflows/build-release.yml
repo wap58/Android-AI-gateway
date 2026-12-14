@@ -81,18 +81,17 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "基版本 $BASE → CI 版本 $VERSION"
           sed -i -E "s/^(\s*versionName\s*=\s*)\".*\"/\1\"$VERSION\"/" app/build.gradle.kts
-          # ★★ versionCode 规则（2026-12-14 修）：
-          #   之前是 `base + CI_NO`，CI 号一直涨，迟早会撞上/超过正式版的 code：
-          #   1.1.10 时 base=220 + 10 = 230，而正式版 1.2.0 也是 230 ——
-          #   系统认为「同一版本」直接拒绝覆盖（安装失败 -25 / 无法降级）。
+          # ★★ versionCode 规则（2026-12-14 用户定）：
+          #   **CI 版与正式版共用同一个 versionCode 序列，每次构建 +1。**
+          #   不再做 base + CI_NO 的叠加（那会把 CI 版推到正式版前面 10 号，
+          #   导致正式版反而装不上 / 看起来像降级）。
           #
-          #   改成**固定高段位**：CI 版 code = 9000 + 构建号。
-          #   正式版的 code 走 build.gradle.kts（< 1000），两者永不相撞，
-          #   且 CI 版永远能覆盖正式版、正式版永远能覆盖旧版（不会撞）。
-          CI_NO=$(cat .ci-build-number 2>/dev/null || echo 0)
-          NEWCODE=$((9000 + CI_NO))
+          #   实现：versionCode 就是唯一的递增计数器。
+          #   CI 构建时 +1 并写回仓库（紧随其后的正式版从同一序列继续 +1）。
+          BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          NEWCODE=$((BASE_CODE + 1))
           sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEWCODE/" app/build.gradle.kts
-          echo "versionCode → $NEWCODE（CI 固定段 9000+）"
+          echo "versionCode $BASE_CODE → $NEWCODE（唯一序列 +1）"
           grep -E '^\s*(versionCode|versionName)' app/build.gradle.kts
 
       # 计数器改动要提交回仓库，否则下次构建又从旧值开始，ci 编号会重复。
