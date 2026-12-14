@@ -81,22 +81,21 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "基版本 $BASE → CI 版本 $VERSION"
           sed -i -E "s/^(\s*versionName\s*=\s*)\".*\"/\1\"$VERSION\"/" app/build.gradle.kts
-          # ★★ versionCode 规则（2026-12-14 用户定）：**唯一递增序列**，
-          #   CI 与正式版**共用一条线**，谁出包谁 +1 并写回仓库。
-          #   绝不能出现「CI 跳很多、正式版只 +1」那种叠加算法 ——
-          #   那会让正式版的 code 反而比已装设备低，导致无法覆盖安装（只能卸载丢数据）。
+          # ★★ versionCode 规则（2026-12-14 用户定）：**一条线，谁出包谁 +1**。
+          #   本地构建、CI 构建、正式版发布三者共用同一条序列，
+          #   都从「max(仓库值, .min-version-code) + 1」取值，并写回 .min-version-code。
           #
-          #   仓库里 versionCode = N：
-          #     CI 构建   → 产物 N+1，写回仓库 → 序列到 N+1
-          #     正式版构建 → 产物 N+1，写回仓库 → 序列到 N+2
-          #
-          #   两边都一样：**产物 = 当前值 + 1，然后写回**。永不重复、永不倒退。
-          BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
-          NEWCODE=$((BASE_CODE + 1))
+          #   于是本地怎么折腾，后续 CI / 正式版的号**一定更大**：
+          #   装过本地包的设备（哪怕没 root）也能正常覆盖升级，永不出现降级。
+          #   跳号允许（本地多构建几次会跳），跳低绝不允许。
+          CUR=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          MIN=$(cat .min-version-code 2>/dev/null | tr -dc '0-9'); MIN=${MIN:-0}
+          BASE_CODE=$(( CUR > MIN ? CUR : MIN ))
+          NEWCODE=$(( BASE_CODE + 1 ))
           sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEWCODE/" app/build.gradle.kts
-          # 记录已发出去的最高 code（CI 包也是真发出去的包，必须计入下限）
           echo "$NEWCODE" > .min-version-code
-          echo "versionCode $BASE_CODE → $NEWCODE（唯一序列 +1）"
+          echo "versionCode：仓库 $CUR / 已发最高 $MIN → 本次 $NEWCODE"
+          grep -E '^\s*(versionCode|versionName)' app/build.gradle.kts
           grep -E '^\s*(versionCode|versionName)' app/build.gradle.kts
 
       # ★ 只把 versionCode 与计数器提交回仓库，**不回写 versionName**：

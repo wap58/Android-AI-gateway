@@ -56,14 +56,20 @@ jobs:
       - name: 单元测试
         run: gradle :core:test --console=plain
 
-      - name: 读取版本号
+      - name: 读取版本号并推进 versionCode
         id: version
         run: |
           VERSION=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"(.*)".*/\1/')
-          CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          CUR=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          MIN=$(cat .min-version-code 2>/dev/null | tr -dc '0-9'); MIN=${MIN:-0}
+          BASE=$(( CUR > MIN ? CUR : MIN ))
+          CODE=$(( BASE + 1 ))
+          # 先把号写进 build.gradle.kts，打包就用它
+          sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$CODE/" app/build.gradle.kts
+          echo "$CODE" > .min-version-code
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "本次版本：$VERSION (vc$CODE)"
+          echo "本次版本：$VERSION (vc$CODE)　｜ 仓库 $CUR / 已发最高 $MIN"
 
       # ★★ 防降级闸门（2026-12-14 用户要求）：
       #   本次 versionCode 必须**大于最近一次已发布 Release 的实际 code**。
@@ -77,20 +83,15 @@ jobs:
           REPO="${{ github.repository }}"
           echo "本次 versionCode = $NEW"
 
-          # 已发布的最大 code：从最近 10 个正式 Release 的 body 里读
-          # 「(build N)」或发布时写入的 code 标记；没有就回落到 git 历史。
-          # 已发布的最大 code。
-          # ① 优先读 Release 说明里标注的 vcN（新的发布都会写）；
-          # ② 没有标注时退回仓库里的 .min-version-code（记录已发出去的最高 code）。
+          # 已发布的最大 code：读最近 10 个正式 Release 说明里的 vcN 标注。
+          # ★ 不能用 .min-version-code 比 —— 那里面刚被写成本次值（含本次），会自比失败。
           REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/$REPO/releases?per_page=10" || echo '')
-          FROM_REL=$(echo "$REL" | grep -oE 'vc[0-9]+' | tr -d 'vc' | sort -n | tail -1)
-          FROM_FILE=$(cat .min-version-code 2>/dev/null | tr -dc '0-9')
-          MAXPUB=$(( ${FROM_REL:-0} > ${FROM_FILE:-0} ? ${FROM_REL:-0} : ${FROM_FILE:-0} ))
-          echo "已发布最大 versionCode = $MAXPUB（Release 标注 ${FROM_REL:-无} / 记录文件 ${FROM_FILE:-无}）"
+          MAXPUB=$(echo "$REL" | grep -oE 'vc[0-9]+' | tr -d 'vc' | sort -n | tail -1)
+          MAXPUB=${MAXPUB:-0}
+          echo "已发布最大 versionCode = $MAXPUB"
 
-          # ★ 只和「已经发出去的最高 code」比，不和 HEAD~1 比
-          #   （产物用 build.gradle.kts 当前值，与上次提交相同是正常的）。
+          # 只在「本次 <= 已发布最大」时拦截（真正的降级）。
           if [ "$MAXPUB" -gt 0 ] && [ "$NEW" -le "$MAXPUB" ]; then
             echo "::error::versionCode 未递增（本次 $NEW <= 已发布最高 $MAXPUB）。已装设备无法覆盖安装（只能卸载重装、数据丢失）。请先提高 versionCode。"
             exit 1
@@ -103,19 +104,17 @@ jobs:
       # ★ versionCode 是**唯一递增序列**（CI 与正式版共用一条线，谁出包谁 +1）。
       #   打包用的是读取到的当前值，构建完成后 +1 写回仓库，
       #   下一轮（无论 CI 或正式版）从新值继续，永不重复、永不跳号。
-      - name: versionCode +1 写回
+      # versionCode 已在「读取版本号并推进」步骤里写成本次值；
+      # 这里只负责把它和 .min-version-code 提交回仓库，不再二次 +1。
+      - name: 提交 versionCode 与下限记录
         run: |
-          CUR=${{ steps.version.outputs.code }}
-          NEXT=$((CUR + 1))
-          sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEXT/" app/build.gradle.kts
-          # 记录「已发出去的最高 code」，供下次防降级闸门使用
-          echo "$CUR" > .min-version-code
+          USED=${{ steps.version.outputs.code }}
           git config user.name "ci-bot"
           git config user.email "ci-bot@local"
           git add app/build.gradle.kts .min-version-code
-          git diff --cached --quiet || git commit -m "release: v${{ steps.version.outputs.version }} (vc$CUR)，versionCode → $NEXT"
+          git diff --cached --quiet || git commit -m "release: v${{ steps.version.outputs.version }} (vc$USED)"
           git push || echo "推送 versionCode 失败（可能并发），本次产物不受影响"
-          echo "本次产物 vc$CUR，仓库已推进到 vc$NEXT"
+          echo "本次产物 vc$USED，已记录为已发最高值"
 
       - name: 生成更新日志（仅应用相关变化）
         id: changelog
@@ -146,6 +145,9 @@ jobs:
             echo "## 更新内容（${PREV_TAG:-首次发布} → v${{ steps.version.outputs.version }}）"
             echo ""
             echo "$LOG"
+            echo ""
+            echo "---"
+            echo "构建版本：v${{ steps.version.outputs.version }} (vc${{ steps.version.outputs.code }})"
             echo "CHANGELOG_EOF"
           } >> "$GITHUB_OUTPUT"
 
