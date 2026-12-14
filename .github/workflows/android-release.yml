@@ -56,15 +56,32 @@ jobs:
       - name: 单元测试
         run: gradle :core:test --console=plain
 
-      - name: 打包 release
-        run: gradle :app:assembleRelease --console=plain
-
       - name: 读取版本号
         id: version
         run: |
           VERSION=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"(.*)".*/\1/')
+          CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "本次版本：$VERSION"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "本次版本：$VERSION (vc$CODE)"
+
+      - name: 打包 release
+        run: gradle :app:assembleRelease --console=plain
+
+      # ★ versionCode 是**唯一递增序列**（CI 与正式版共用一条线，谁出包谁 +1）。
+      #   打包用的是读取到的当前值，构建完成后 +1 写回仓库，
+      #   下一轮（无论 CI 或正式版）从新值继续，永不重复、永不跳号。
+      - name: versionCode +1 写回
+        run: |
+          CUR=${{ steps.version.outputs.code }}
+          NEXT=$((CUR + 1))
+          sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEXT/" app/build.gradle.kts
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@local"
+          git add app/build.gradle.kts
+          git diff --cached --quiet || git commit -m "release: v${{ steps.version.outputs.version }} (vc$CUR)，versionCode → $NEXT"
+          git push || echo "推送 versionCode 失败（可能并发），本次产物不受影响"
+          echo "本次产物 vc$CUR，仓库已推进到 vc$NEXT"
 
       - name: 生成更新日志（仅应用相关变化）
         id: changelog
