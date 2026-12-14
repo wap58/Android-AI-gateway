@@ -94,6 +94,8 @@ jobs:
           BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           NEWCODE=$((BASE_CODE + 1))
           sed -i -E "s/^(\s*versionCode\s*=\s*)[0-9]+/\1$NEWCODE/" app/build.gradle.kts
+          # 记录已发出去的最高 code（CI 包也是真发出去的包，必须计入下限）
+          echo "$NEWCODE" > .min-version-code
           echo "versionCode $BASE_CODE → $NEWCODE（唯一序列 +1）"
           grep -E '^\s*(versionCode|versionName)' app/build.gradle.kts
 
@@ -106,7 +108,7 @@ jobs:
           # 先把 versionName 还原成不含 -ci.N 的正式名再提交
           BASE_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"(.*)".*/\1/' | sed -E 's/-ci\.[0-9]+$//')
           sed -i -E "s/^(\s*versionName\s*=\s*)\".*\"/\1\"$BASE_NAME\"/" app/build.gradle.kts
-          git add .ci-build-number app/build.gradle.kts
+          git add .ci-build-number app/build.gradle.kts .min-version-code
           git diff --cached --quiet || git commit -m "ci: 构建号 $(cat .ci-build-number) / vc $(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
           git push || echo "推送失败（可能是并发构建），不影响本次产物"
 
