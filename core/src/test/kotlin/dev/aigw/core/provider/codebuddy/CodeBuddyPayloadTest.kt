@@ -92,6 +92,18 @@ class CodeBuddyPayloadTest {
     }
 
     @Test
+    fun `HTTP 400 带业务码 4011 判为限流而不是客户端错误`() {
+        // 实测上游限流会以 HTTP 400 + code 4011 回来，文案是 "requests have exceeded the rate limit"。
+        // 归到 CLIENT 的话网关会 ABORT_IMMEDIATELY：不重试、不换号、不切供应商，用户直接看到报错。
+        val body = """{"code":4011,"error":"We're sorry, your requests have exceeded the rate limit. Please wait and try again later."}"""
+        assertEquals(ErrorKind.SOFT_RATE, provider.classify(400, body).kind)
+        // 业务码缺失时按文案兜底
+        assertEquals(ErrorKind.SOFT_RATE, provider.classify(400, """{"message":"requests have exceeded the rate limit"}""").kind)
+        // 普通 400 仍然是客户端错误（不能被这次改动放宽）
+        assertEquals(ErrorKind.CLIENT, provider.classify(400, """{"code":4001,"message":"invalid param"}""").kind)
+    }
+
+    @Test
     fun `非法 JSON 原样返回不抛异常`() {
         assertEquals("not-json", prepareCodeBuddyBody("not-json"))
     }

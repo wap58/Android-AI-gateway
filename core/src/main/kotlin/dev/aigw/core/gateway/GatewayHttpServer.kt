@@ -726,6 +726,7 @@ class GatewayHttpServer(
                     // 剩余为上游侧可重试错误（5xx/429/网络/额度/404）：计入熔断与健康指标
                     cb.recordFailure()
                     pMetrics.record(false, elapsed, "http_${call.status}")
+                    failureKinds.add(error.kind)
                     providerLastError = error.message
                     lastHttpStatus = call.status
                     gateHandle.release()

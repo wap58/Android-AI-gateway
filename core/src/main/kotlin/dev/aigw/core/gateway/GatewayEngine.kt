@@ -1294,7 +1294,13 @@ class GatewayEngine(
             points = if (result.ok || result.points > 0) result.points else entry.points,
             // 同理：失败不要把「今日已签到」覆盖成「查询失败」——
             // 那会让用户以为今天没签上，而实际上早就签好了。
-            message = if (result.ok) result.message else entry.lastMessage.ifEmpty { result.message },
+            message = if (result.ok) result.message
+                // 已经签过（lastMessage 以「签到成功」或「今日已签到」开头）时，
+                // 刷新失败不要把它擦掉 —— 否则界面上看起来像今天没签上。
+                else if (entry.lastMessage.isNotEmpty() &&
+                    (entry.lastMessage.startsWith("签到成功") || entry.lastMessage.startsWith("今日已签到"))
+                ) entry.lastMessage
+                else result.message,
             grantedAt = nowMillis(),
         )
         // 签到记录也落一条，和小浣熊等在同一个页面里可见

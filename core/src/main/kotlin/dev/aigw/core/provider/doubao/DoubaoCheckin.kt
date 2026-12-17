@@ -92,6 +92,14 @@ object DoubaoCheckin {
       if (!id) throw new Error('注册 web_id 失败');
       log('web_id registered: ' + id);
       return id;
+    }).catch(function(e){
+      // 兜底：mcs 不可达时用「毫秒时间戳 + 随机」拼一个 19 位数字。
+      // 上游只校验它是纯数字长串（成功那次的 web_id 也是同一形态）。
+      // 宁可带一个可能不被采信的 id 往下走，也不要整轮卡死在 Failed to fetch ——
+      // 那样连「今天已签到」都读不出来，界面就成"查询失败"了。
+      var fb = String(Date.now()) + String(Math.floor(Math.random() * 900000 + 100000));
+      log('web_id 注册失败(' + (e && e.message ? e.message : e) + ')，用本地兜底 ' + fb);
+      return fb;
     });
   }
 

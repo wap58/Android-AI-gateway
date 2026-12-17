@@ -187,6 +187,10 @@ class CodeBuddyProvider(
             status == 404 -> ErrorKind.NOT_FOUND
             status in 500..599 -> ErrorKind.SERVER
             businessCode(body) == CODE_MODEL_LIMITED -> ErrorKind.MODEL_LIMIT
+            // 限流也会以 HTTP 400 + 业务码 4011 出现（「requests have exceeded the rate limit」）：
+            // 未识别时会落进下面的 CLIENT 分支 → 立即中止、不换号不重试，用户直接看到报错。
+            businessCode(body) == CODE_RATE_LIMITED -> ErrorKind.SOFT_RATE
+            matchesRateLimit(body) -> ErrorKind.SOFT_RATE
             matchesQuota(body) -> ErrorKind.QUOTA
             matchesSessionDead(body) -> ErrorKind.SESSION_DEAD
             status in 400..499 -> ErrorKind.CLIENT
@@ -198,6 +202,12 @@ class CodeBuddyProvider(
     /** 取响应体里的业务码；取不到/非数字返回 null。 */
     private fun businessCode(body: String): Long? =
         runCatching { JsonParser.parseString(body).asJsonObject.get("code")?.asLong }.getOrNull()
+
+    /** 限流文案兜底（业务码缺失时用）。 */
+    private fun matchesRateLimit(body: String): Boolean {
+        val lower = body.lowercase()
+        return RATE_LIMIT_MARKERS.any { lower.contains(it) }
+    }
 
     override fun creditInfo(account: ProviderAccount): CreditInfo? {
         val credential = parse(account) ?: return null
@@ -2065,11 +2075,20 @@ class CodeBuddyProvider(
 
         const val PRODUCT_CODE = "p_tcaca"
 
+        /** 限流业务码：HTTP 400 + code 4011（"requests have exceeded the rate limit"）。 */
+        const val CODE_RATE_LIMITED = 4011L
+
         /** 余额不足关键词（上游没有稳定错误码，按文案兜底）。 */
         private val QUOTA_MARKERS = listOf(
             "insufficient credit", "no credit", "credit exhausted", "out of credit",
             "quota exceeded", "quota exhaust", "payment required", "credit not enough",
             "not enough credit", "积分不足", "额度不足", "余额不足", "积分用完", "额度用尽", "没有积分",
+        )
+
+        /** 限流文案兜底（业务码缺失时用）。 */
+        private val RATE_LIMIT_MARKERS = listOf(
+            "exceeded the rate limit", "rate limit", "too many requests",
+            "请求过于频繁", "限流",
         )
 
         private val SESSION_DEAD_MARKERS = listOf("Offline user session not found", "12153")

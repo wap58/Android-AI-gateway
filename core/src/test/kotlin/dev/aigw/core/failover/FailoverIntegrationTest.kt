@@ -325,7 +325,9 @@ class FailoverIntegrationTest {
         val server = GatewayHttpServer(engine, "127.0.0.1", 0).apply { start(0, true) }
         try {
             val (status, _) = post(server.listeningPort, "my-model")
-            assertEquals(503, status)
+            // 两个候选都是 5xx → 聚合结果归 SERVER → 502 upstream_error
+            // （曾经 failureKinds 漏记这类错误，只能落到 503「所有候选供应商均不可用」）
+            assertEquals(502, status)
             val record = engine.callLogStore.list().firstOrNull()
             assertTrue(record != null, "全候选失败也应留下一条调用记录")
             assertEquals(502, record.httpStatus, "应记录最后一次上游的真实状态")
@@ -412,8 +414,9 @@ class FailoverIntegrationTest {
         val server = GatewayHttpServer(engine, "127.0.0.1", 0).apply { start(0, true) }
         try {
             val (status, resp) = post(server.listeningPort, "my-model")
-            assertEquals(503, status)
-            assertTrue(resp.contains("所有候选供应商均不可用"))
+            // 两个候选都是 5xx → 聚合归 SERVER → 502 upstream_error（不再落到 503 兜底）
+            assertEquals(502, status)
+            assertTrue(resp.contains("上游服务异常"))
             assertTrue(resp.contains("p1"))
             assertTrue(resp.contains("p2"))
         } finally {

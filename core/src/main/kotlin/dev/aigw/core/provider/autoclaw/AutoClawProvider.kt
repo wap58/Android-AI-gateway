@@ -831,10 +831,21 @@ internal class AutoClawProvider(
             status == 429 -> ErrorKind.SOFT_RATE
             status == 404 -> ErrorKind.NOT_FOUND
             status == 0 -> ErrorKind.NETWORK
+            // 限流可能以 HTTP 400 + 业务码 4011 出现（"requests have exceeded the rate limit"）：
+            // 不识别会落进下面的 CLIENT 分支 → 立即中止、不换号不重试。
+            status in 400..499 && isRateLimited(body) -> ErrorKind.SOFT_RATE
             status in 400..499 -> ErrorKind.CLIENT
             else -> ErrorKind.SERVER
         }
         return UpstreamError(kind = kind, message = extractMessage(body).ifEmpty { "上游 HTTP $status" })
+    }
+
+    /** 限流判定：业务码 4011 或响应文案含限流关键词。 */
+    private fun isRateLimited(body: String): Boolean {
+        val code = runCatching { JsonParser.parseString(body).asJsonObject.get("code")?.asLong }.getOrNull()
+        if (code == 4011L) return true
+        val lower = body.lowercase()
+        return RATE_LIMIT_MARKERS.any { lower.contains(it) }
     }
 
     private fun mapError(status: Int, raw: String): String {
@@ -943,4 +954,12 @@ internal class AutoClawProvider(
         get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
             runCatching { it.asDouble }.getOrNull()
         }
+
+    private companion object {
+        /** 限流文案兜底（上游 400 + 4011 时用）。 */
+        private val RATE_LIMIT_MARKERS = listOf(
+            "exceeded the rate limit", "rate limit", "too many requests",
+            "请求过于频繁", "限流",
+        )
+    }
 }
