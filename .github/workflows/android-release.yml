@@ -76,27 +76,21 @@ jobs:
       #   否则 Android 拒绝安装（INSTALL_FAILED_VERSION_DOWNGRADE / -25），
       #   没 root 的设备只能卸载重装，用户数据全丢。宁可构建失败也不要发装不上的包。
       - name: 防降级检查（versionCode 必须递增）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NEW=${{ steps.version.outputs.code }}
-          REPO="${{ github.repository }}"
           echo "本次 versionCode = $NEW"
 
-          # 已发布的最大 code：读最近 10 个正式 Release 说明里的 vcN 标注。
-          # ★ 不能用 .min-version-code 比 —— 那里面刚被写成本次值（含本次），会自比失败。
-          REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$REPO/releases?per_page=10" || echo '')
-          MAXPUB=$(echo "$REL" | grep -oE 'vc[0-9]+' | tr -d 'vc' | sort -n | tail -1)
-          MAXPUB=${MAXPUB:-0}
-          echo "已发布最大 versionCode = $MAXPUB"
+          # 比对基准 = 上一次已记录的最高值（git HEAD 里的 .min-version-code，**不含本次推进**）。
+          # 不能解析 Release 正文里的数字：更新日志是提交标题原文，可能带 "vc242" 这类字样
+          #（旧提交标题里就有），会被误当成已发布版本号，把正常发布拦死。
+          PREV=$(git show HEAD:.min-version-code 2>/dev/null | tr -dc '0-9'); PREV=${PREV:-0}
+          echo "已记录最高 versionCode = $PREV"
 
-          # 只在「本次 <= 已发布最大」时拦截（真正的降级）。
-          if [ "$MAXPUB" -gt 0 ] && [ "$NEW" -le "$MAXPUB" ]; then
-            echo "::error::versionCode 未递增（本次 $NEW <= 已发布最高 $MAXPUB）。已装设备无法覆盖安装（只能卸载重装、数据丢失）。请先提高 versionCode。"
+          if [ "$PREV" -gt 0 ] && [ "$NEW" -le "$PREV" ]; then
+            echo "::error::versionCode 未递增（本次 $NEW <= 已记录最高 $PREV）。已装设备无法覆盖安装（只能卸载重装、数据丢失）。请先提高 versionCode。"
             exit 1
           fi
-          echo "✓ 防降级检查通过（本次 $NEW > 已发布最高 $MAXPUB）"
+          echo "✓ 防降级检查通过（本次 $NEW > 已记录最高 $PREV）"
 
       - name: 打包 release
         run: gradle :app:assembleRelease --console=plain
