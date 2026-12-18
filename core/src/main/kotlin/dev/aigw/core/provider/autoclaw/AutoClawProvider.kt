@@ -586,22 +586,12 @@ internal class AutoClawProvider(
         )
     }
 
-    // ------------------------------------------------------------------ 任务
+    // ------------------------------------------------------------------ 任务 / 签到（2026-12 新接口）
 
-    /**
-     * 任务清单（硬编码，2026-11-10 实机流水验证）。
-     *
-     * 为什么不读 task-list：那份列表只有 4 条 daily，**不含两个 lobster 新手任务**，
-     * 但 `task-complete` 提交 lobster id 确实能领到 500+500（14:55 流水实证）。
-     * 所以新手任务只能硬编码提交，不能以 task-list 为准。
-     *
-     * 另一类「每周限时激励 +5000」「随时随地使用 AutoClaw +500」是登录型奖励，
-     * 上游只在官方 App 登录时下发，API 领不了，这里不做也不假装能做。
-     */
-    private val dailyTasks = listOf("daily_signin" to 200)
-    private val newbieTasks = listOf(
-        "newbie_cloud_lobster" to 500,
-        "newbie_local_lobster" to 500,
+    /** 新版签到/活动（2026-12 起）。 */
+    private val checkin = AutoClawCheckin(
+        hooks = { hooks.onLog(it) },
+        deviceIdOf = { c -> credentialDeviceId(c) },
     )
 
     override fun performAction(
@@ -612,13 +602,11 @@ internal class AutoClawProvider(
         val credential = AutoClawCredential.parse(account.secret)
             ?: return ProviderActionResult.failure("凭证损坏")
         return when (action) {
-            // 每日签到 = 签到 + 灵感中心 + 登录活跃（活动福利，见 claimDaily）
             ACTION_CHECKIN_DAILY -> claimDaily(credential, account.uid)
 
-            // 新手任务：只领旧版两个 lobster，不触发活跃钩子
-            ACTION_TASKS -> claimTasks(credential, newbieTasks, "新手任务")
+            ACTION_TASKS -> claimNewbie(credential)
 
-            // 批量签到：全领一遍，含活跃触发
+            // 批量签到：签到卡片 + 活跃福利 + 新手任务
             ACTION_CHECKIN -> claimDaily(credential, account.uid, includeNewbie = true)
 
             else -> ProviderActionResult.unsupported(action)
@@ -626,256 +614,86 @@ internal class AutoClawProvider(
     }
 
     /**
-     * 每日签到（含活动福利触发）。
+     * 每日签到（2026-12 新机制）：连续签到卡片 + 登录活跃活动福利（+ 可选新手任务）。
      *
-     * 照搬 ProvidersPlugin/Agent2Providers 的分层：
-     *   1. 先领任务，成败就是这条结果行的成败
-     *   2. 看本次有没有涨分
-     *   3. 没涨 → 打一次 user-info（客户端启动同款「登录」动作）让服务端发 campaign 奖
-     *      涨了就不打（用户当天开过客户端时零浪费）
-     *
-     * 这样「每日签到」的文案只反映签到本身，不再和 5000 混在一起。
+     * 旧 `daily_signin`（task-list / task-complete）两个 host 已 404（2026-12-18 实测）。
+     * 现在：
+     *   1. 连续签到卡片 `/asset-operation/api/v1/checkin/{card,claim}` → 领连签积分
+     *   2. 登录活跃 `POST /userapi/v1/user-info`（2.x 指纹头）→ 触发 Weekly Perks / 登录奖励，
+     *      再用 `ledgers_std` 核对当天到账合计
      */
     private fun claimDaily(
         credential: AutoClawCredential,
         uid: String = "",
         includeNewbie: Boolean = false,
     ): ProviderActionResult {
-        val tasks = if (includeNewbie) dailyTasks + newbieTasks else dailyTasks
-        val base = claimTasks(credential, tasks, "签到", withInspiration = true)
+        val card = checkin.checkinCard(credential)
+        hooks.onLog("AutoClaw 连续签到卡片：ok=${card.ok} kind=${card.kind} amount=${card.amount} ${card.message}")
 
-        // 本次已涨分就不再打钩子
-        if (base.kind != "already") return base
-
-        // 没涨分（今天已领过或上游幂等）：补一次登录活跃。
-        // 活动奖（周激励 5000 / 新手 7 天礼）和签到是两套发放，签到「已领过」不代表活动奖也到了。
+        // 登录活跃：联动活动福利
         val before = sandbox.points(credential)
-        if (uid.isNotEmpty()) {
-            if (activeTriggeredOn[uid] == todayKey()) return base
-            activeTriggeredOn[uid] = todayKey()
-        }
-        if (!triggerLoginActive(credential)) return base
-        Thread.sleep(PROMOTION_SETTLE_MS)
+        val reward = runCatching { checkin.triggerLoginActive(credential) }.getOrDefault(0L)
         val after = sandbox.points(credential)
-        val gained = if (before != null && after != null) (after - before).toInt() else 0
-        return if (gained > 0) {
-            ProviderActionResult.success("签到 +$gained 积分（当前 ${after?.toLong() ?: "-"}）")
+
+        val parts = mutableListOf<String>()
+        var amount = 0L
+        var anyClaimed = false
+        parts += card.message
+        if (card.kind == "claimed") anyClaimed = true
+        amount += card.amount
+
+        if (reward > 0) {
+            parts += "活动福利 +$reward"
+            amount += reward
+            anyClaimed = true
+        } else if (before != null && after != null && after > before) {
+            val d = (after - before).toLong()
+            parts += "积分到账 +$d"
+            amount += d
+            anyClaimed = true
         } else {
-            base
+            parts += "今日无活动福利到账"
         }
+
+        if (includeNewbie) {
+            val nb = claimNewbie(credential)
+            if (nb.ok) parts += nb.message
+        }
+
+        val msg = parts.joinToString("；")
+        val ok = card.ok || anyClaimed
+        val kind = if (!ok) "failed" else if (anyClaimed) "claimed" else "already"
+        return ProviderActionResult(ok, msg, amount = amount, kind = kind)
     }
 
-    /**
-     * 领取一组任务。
-     *
-     * **判定只信积分增量**：上游 `task-complete` 的响应里没有 `success` 字段，
-     * 之前按 `success == true` 判定，缺字段就当成「已领完」，
-     * 于是明明领到了（流水 +500 已入账）界面却报「已领完」。
-     *
-     * 现在：只要 HTTP 2xx 就算提交成功；涨分才算真到账；
-     * 提交了但没涨分，如实说「已提交」而不是谎报「已领完」。
-     */
-    private fun claimTasks(
-        credential: AutoClawCredential,
-        tasks: List<Pair<String, Int>>,
-        label: String,
-        withInspiration: Boolean = false,
-    ): ProviderActionResult {
-        val before = sandbox.points(credential)
-        var submitted = 0
-        var already = 0
-        val failures = mutableListOf<String>()
-
-        for ((taskId, _) in tasks) {
-            val body = JsonObject().apply { addProperty("task_id", taskId) }.toString()
-            val (status, text) = signedPost(
-                "${AutoClawConstants.userApiHost(credential.realm)}/autoclaw-proxy/proxy/autoclaw-task-complete",
-                credential,
-                body,
-            )
-            if (status !in 200..299) {
-                failures.add("$taskId(HTTP $status)")
-                continue
+    /** 新手任务（identity-tasks：list → 对 status=claim 的领取）。 */
+    private fun claimNewbie(credential: AutoClawCredential): ProviderActionResult {
+        val tasks = checkin.listNewbieTasks(credential)
+        if (tasks.isEmpty()) return ProviderActionResult.failure("新手任务列表为空或读取失败")
+        val claimable = tasks.filter { it.status == "claim" }
+        if (claimable.isEmpty()) {
+            val done = tasks.count { it.status == "completed" || it.status == "claimed" || it.status == "done" }
+            return ProviderActionResult.success("新手任务：已领 $done/${tasks.size}，暂无可领").copy(kind = "already")
+        }
+        var okCount = 0
+        var reward = 0L
+        val names = mutableListOf<String>()
+        for (t in claimable) {
+            if (checkin.claimNewbieTask(credential, t.category)) {
+                okCount++
+                reward += t.reward
+                names += t.title
             }
-            submitted++
-            // 上游对已领过的任务回 already_completed=true；这个字段可信，如实计数
-            val done = runCatching { JsonParser.parseString(text).asJsonObject }
-                .getOrNull()?.obj("data")
-                ?.get("already_completed")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
-            if (done) already++
-            hooks.onLog("AutoClaw $label $taskId → ${text.take(200)}")
         }
-        if (withInspiration) claimInspiration(credential)?.let { submitted++ }
-
-        val after = sandbox.points(credential)
-        val gained = if (before != null && after != null) (after - before).toInt() else 0
-        val allAlready = submitted > 0 && already == submitted
-        return when {
-            gained > 0 -> ProviderActionResult.success("$label +$gained 积分（当前 ${after?.toLong() ?: "-"}）")
-            failures.isNotEmpty() -> ProviderActionResult.failure("$label 失败：${failures.joinToString(",")}")
-            allAlready -> ProviderActionResult.success("${label}今日已领取").copy(kind = "already")
-            // 提交成功但没涨分：上游幂等，通常是今天已经领过（task-list 状态滞后）
-            submitted > 0 -> ProviderActionResult.success("${label}今日已领取").copy(kind = "already")
-            else -> ProviderActionResult.failure("没有可领取的任务")
-        }
-    }
-
-    /**
-     * 领灵感中心奖励。返回「已领过/无条目」的计数用于文案。
-     *
-     * 链路：`inspiration-center` 取 `inspiration_id` → `inspiration-task-complete` 领奖。
-     * 之前直接调 `daily_inspiration_center` 任务 id 是错的，那个 task 不存在。
-     * 幂等：560118 = 今日已完成。
-     */
-    private fun claimInspiration(credential: AutoClawCredential): Int? {
-        val host = AutoClawConstants.userApiHost(credential.realm)
-        val listBody = JsonObject().apply {
-            addProperty("source_id", AutoClawConstants.SOURCE_ID)
-            addProperty("device_id", deviceId())
-            addProperty("biz_app_id", "autoclaw")
-        }.toString()
-        val (ls, lt) = signedPost("$host/agentdr/v1/assistant/inspiration-center", credential, listBody)
-        if (ls !in 200..299) return null
-        val root = runCatching { JsonParser.parseString(lt).asJsonObject }.getOrNull() ?: return null
-        val arr = (root.obj("data")?.get("list") ?: root.get("list"))
-            ?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        var already = 0
-        for (el in arr) {
-            val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
-            val id = o.str("inspiration_id").ifEmpty { o.str("id") }
-            if (id.isEmpty()) continue
-            val body = JsonObject().apply {
-                addProperty("source_id", AutoClawConstants.SOURCE_ID)
-                addProperty("device_id", deviceId())
-                addProperty("inspiration_id", id)
-            }.toString()
-            val (cs, ct) = signedPost(
-                "$host/agentdr/v1/assistant/inspiration-task-complete",
-                credential,
-                body,
-            )
-            if (cs !in 200..299) continue
-            val code = runCatching { JsonParser.parseString(ct).asJsonObject }
-                .getOrNull()?.get("code")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
-            if (code != 0) already++
-        }
-        return already
-    }
-
-    /**
-     * 打「登录活跃」钩子，触发服务端 `event_type=autoclaw_user_active` 的活动奖。
-     *
-     * ★ 关键发现（来源：ProvidersPlugin/Agent2Providers 插件源码 checkin.rs 注释，
-     *   ​2026-10-15 实测）：服务端把「登录」的判据挂在 `POST /userapi/v1/user-info` 上，
-     *   这是客户端每次启动都会打的接口。签到本身、`refresh` 强制刷新、home-fetch
-     *   **都不触发**发放；只有 user-info 打下去，「每周限时激励 5000」「随时随地使用
-     *   AutoClaw 500」这类无 grant_id 的 campaign 奖才立刻入账。
-     *
-     * 特性：只带 access token（不轮换 token，无副作用）、幂等（重复调用不重复入账）、
-     * 版本无关。body 与客户端 `withWebInfo` 一致：source_id + device_id。
-     */
-    private fun triggerLoginActive(credential: AutoClawCredential): Boolean {
-        val body = JsonObject().apply {
-            addProperty("source_id", AutoClawConstants.SOURCE_ID)
-            addProperty("device_id", deviceId())
-        }.toString()
-        val (status, text) = signedPost(
-            "${AutoClawConstants.userApiHost(credential.realm)}/userapi/v1/user-info",
-            credential,
-            body,
-        )
-        val ok = status in 200..299
-        hooks.onLog("AutoClaw 登录活跃钩子 HTTP $status${if (ok) "" else "：" + text.take(150)}")
-        return ok
-    }
-
-    /** 触发活跃钩子后的等待：服务端发放有延迟，参考实现用 1500ms 复核。 */
-    private val PROMOTION_SETTLE_MS = 1500L
-
-    /** 带签名的 POST（userapi 走小写 authorization）。 */
-    private fun signedPost(url: String, credential: AutoClawCredential, body: String): Pair<Int, String> {
-        val ts = System.currentTimeMillis() / 1000
-        val token = if (credential.accessToken.startsWith("Bearer ")) {
-            credential.accessToken
+        return if (okCount > 0) {
+            ProviderActionResult.success("新手任务领取 $okCount 项（${names.joinToString("、")}）+$reward").copy(kind = "claimed", amount = reward)
         } else {
-            "Bearer ${credential.accessToken}"
-        }
-        return try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("X-Version", AutoClawConstants.CLIENT_VERSION)
-                setRequestProperty("X-Tm", "linux")
-                setRequestProperty("X-Product", "autoclaw")
-                setRequestProperty("X-Client-Type", "pc")
-                setRequestProperty("X-Channel", "official")
-                setRequestProperty("X-Auth-Appid", AutoClawConstants.APP_ID)
-                setRequestProperty("X-Auth-TimeStamp", ts.toString())
-                setRequestProperty("X-Auth-Sign", AutoClawConstants.sign(ts))
-                setRequestProperty("X-Trace-Id", java.util.UUID.randomUUID().toString())
-                setRequestProperty("X-Lang", "zh-CN")
-                // ★ 小写 authorization：大写会被拒（参考实现实测）
-                setRequestProperty("authorization", token)
-                val bytes = body.toByteArray(Charsets.UTF_8)
-                setFixedLengthStreamingMode(bytes.size)
-                outputStream.use { it.write(bytes) }
-            }
-            val status = conn.responseCode
-            val text = runCatching {
-                (if (status in 200..299) conn.inputStream else conn.errorStream)
-                    ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
-            }.getOrDefault("")
-            runCatching { conn.disconnect() }
-            status to text
-        } catch (e: Exception) {
-            hooks.onLog("AutoClaw 签到异常 ${e.javaClass.simpleName}：${e.message}")
-            0 to ""
+            ProviderActionResult.failure("新手任务领取失败")
         }
     }
 
-    /** 带签名的 GET（userapi 走小写 authorization），用于读任务列表。 */
-    private fun signedGet(url: String, credential: AutoClawCredential): Pair<Int, String> {
-        val ts = System.currentTimeMillis() / 1000
-        val token = if (credential.accessToken.startsWith("Bearer ")) {
-            credential.accessToken
-        } else {
-            "Bearer ${credential.accessToken}"
-        }
-        return try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("X-Version", AutoClawConstants.CLIENT_VERSION)
-                setRequestProperty("X-Tm", "linux")
-                setRequestProperty("X-Product", "autoclaw")
-                setRequestProperty("X-Client-Type", "pc")
-                setRequestProperty("X-Channel", "official")
-                setRequestProperty("X-Auth-Appid", AutoClawConstants.APP_ID)
-                setRequestProperty("X-Auth-TimeStamp", ts.toString())
-                setRequestProperty("X-Auth-Sign", AutoClawConstants.sign(ts))
-                setRequestProperty("X-Trace-Id", java.util.UUID.randomUUID().toString())
-                setRequestProperty("X-Lang", "zh-CN")
-                setRequestProperty("authorization", token)
-            }
-            val status = conn.responseCode
-            val text = runCatching {
-                (if (status in 200..299) conn.inputStream else conn.errorStream)
-                    ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
-            }.getOrDefault("")
-            runCatching { conn.disconnect() }
-            status to text
-        } catch (e: Exception) {
-            hooks.onLog("AutoClaw GET 异常 ${e.javaClass.simpleName}：${e.message}")
-            0 to ""
-        }
-    }
+
+    // （旧的 signedPost/signedGet 已移除：新版走 AutoClawCheckin 的请求头）
 
     /**
      * 积分。接口来自开源项目 `ZFXing-lite/autoclaw2api`：
@@ -909,7 +727,7 @@ internal class AutoClawProvider(
         if (activeTriggeredOn[uid] == today) return
         // 先占位再触发：并发调用时只打一次
         activeTriggeredOn[uid] = today
-        triggerLoginActive(credential)
+        checkin.triggerLoginActive(credential)
     }
 
     override fun creditInfo(account: ProviderAccount): CreditInfo? {
@@ -1035,6 +853,10 @@ internal class AutoClawProvider(
             .digest("autoclaw-device".toByteArray())
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
+
+    /** 账号自己的 device_id（凭证存值 → JWT → 本地派生）。 */
+    private fun credentialDeviceId(c: AutoClawCredential): String =
+        c.deviceId.ifEmpty { deviceIdFromToken(c.accessToken).ifEmpty { deviceId() } }
 
     // ------------------------------------------------------------------ Json 扩展
 

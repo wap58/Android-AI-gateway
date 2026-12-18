@@ -92,6 +92,47 @@ internal object AutoClawConstants {
     /** 签到任务 id（官方「每日签到」）。 */
     const val TASK_DAILY_SIGNIN = "daily_signin"
 
+    // ------------------------------------------------------------------ 2026-12 新旧交替的签到/活动端点
+    //
+    // 2026-12-18 实测：旧 `autoclaw-task-list` / `autoclaw-task-complete`
+    // （daily_signin）两个 host 全部 404 —— 官方已下线旧签到接口，改成两套并存的新机制：
+    //   A. **连续签到卡片**（2.6 客户端，identity_gateway）：
+    //        GET  /asset-operation/api/v1/checkin/card
+    //        POST /asset-operation/api/v1/checkin/claim  body {client_request_id}
+    //      卡片字段：biz_date / card_visible / claim_status(claimed|processing|未领) /
+    //                claimed_amount / daily.streak.current_streak_days
+    //      拒绝码：650301 不可领 / 650302 发放中 / 650303 身份不可用 / 650304 已领
+    //   B. **登录活跃 / Weekly Perks 福利**（活动奖励，无领取接口）：
+    //        POST /userapi/v1/user-info  body {source_id:"autoclaw", device_id}
+    //        ★ 必须带 2.x 客户端指纹头：X-Version: 2.2.0 / X-Tm: win-x64 /
+    //          X-Channel: AutoClaw20 / User-Agent: AutoClaw/2.2.0 (win-x64)
+    //        （旧的 X-Tm: linux + X-Channel: official 不会触发发放）
+    //      到账核对：GET /agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all
+    //                &cursor=&page_size=50&flow_direction=income
+    //        metadata.event_type 前缀：autoclaw_user_active / autoclaw_user_signup_day /
+    //                                  autoclaw_weekly_perks（或 activity_id 同前缀）
+    //   C. **新手任务**（已从 task-list 挪到 identity-tasks）：
+    //        GET  /agent-assetmgr/api/v1/identity-tasks?biz_app_id=autoclaw&client_version=2.2.0&os=win
+    //        POST /agent-assetmgr/api/v1/identity-tasks/complete
+    //   D. **兑换码**（可选，本应用不做）：POST /agent-assetmgr/api/v1/autoglm-codes/redeem
+    const val PATH_CHECKIN_CARD = "/asset-operation/api/v1/checkin/card"
+    const val PATH_CHECKIN_CLAIM = "/asset-operation/api/v1/checkin/claim"
+    const val PATH_LEDGERS_STD = "/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income"
+    const val PATH_IDENTITY_TASKS = "/agent-assetmgr/api/v1/identity-tasks?biz_app_id=autoclaw&client_version=2.2.0&os=win"
+    const val PATH_IDENTITY_COMPLETE = "/agent-assetmgr/api/v1/identity-tasks/complete"
+
+    /** 新签到卡片 / 活动福利的 2.x 客户端指纹（对齐 Agent2Providers / magpie 实测）。 */
+    const val CARD_VERSION = "2.6.0"
+    const val ACTIVE_VERSION = "2.2.0"
+    const val CARD_UA_CHROME = "152.0.7977.130"
+    const val CARD_UA_ELECTRON = "44.7.0"
+
+    /** 签到卡片拒绝码。 */
+    const val CODE_CHECKIN_NOT_ELIGIBLE = 650301L
+    const val CODE_CHECKIN_PROCESSING = 650302L
+    const val CODE_CHECKIN_IDENTITY_UNAVAILABLE = 650303L
+    const val CODE_CHECKIN_ALREADY_CLAIMED = 650304L
+
     // ------------------------------------------------------------------ 签名
 
     /** `md5("100003&<ts>&<APP_KEY>")`，小写十六进制。 */
