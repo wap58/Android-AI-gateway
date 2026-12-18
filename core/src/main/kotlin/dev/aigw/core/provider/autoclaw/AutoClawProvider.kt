@@ -272,7 +272,25 @@ internal class AutoClawProvider(
                 return FailedChatCall(503, "拿不到 AutoClaw 沙箱，请稍后重试")
             }
         // 2) 唤醒（不唤醒会超时/503）
-        sandbox.wake(usedCred, box)
+        //    ★ wake 404 = 这个沙箱在服务端已经不存在（被回收/销毁）。ensure() 只看
+        //      endTimestamp，本地还以为它活着 → 这时必须重建，否则后面 chat 必然 404。
+        if (!sandbox.wake(usedCred, box)) {
+            hooks.onLog("AutoClaw 唤醒失败（沙箱可能已回收），重建沙箱")
+            val rebuilt = sandbox.forceApply(usedCred) ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
+            if (rebuilt != null) {
+                box = rebuilt
+                sandbox.wake(usedCred, box)
+                hooks.onAccountUpdated(
+                    account.copy(
+                        secret = usedCred.copy(
+                            sandboxId = rebuilt.id,
+                            sandboxEndpoint = rebuilt.endpoint,
+                            sandboxEnd = rebuilt.endTimestamp,
+                        ).toSecret(),
+                    ),
+                )
+            }
+        }
 
         hooks.onLog("AutoClaw 对话 model=$modelKey route=$routeId stream=$stream sandbox=${box.id} bodyLen=${outbound.length}")
 
@@ -310,10 +328,14 @@ internal class AutoClawProvider(
         // ★ 沙箱 404「Not found」：服务端已把缓存里的 sandboxId 清掉（长时间空闲 / 被回收），
         //   而 ensure() 只看 endTimestamp 判断过期，本地还以为它活着 → 一直打同一个死沙箱。
         //   回应：从沙箱列表重新挑一个（或重新申请）并重试一次。
+        //   ★ 重试不要求「新 id 与旧 id 不同」：list 里可能还挂着那个已回收的旧沙箱，
+        //     ensure() 选中它 id 就没变化，但重新 wake 之后它可能已被重建；也可能确实没变
+        //     （服务端列表缓存）。不管怎样，多打一次比直接 503 强。
         if (status == 404 || err.contains("Not found", ignoreCase = true)) {
             hooks.onLog("AutoClaw 沙箱 ${box.id.take(12)} 已失效（404），重新申请后重试")
-            val fresh = sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
-            if (fresh != null && fresh.id != box.id) {
+            val fresh = sandbox.forceApply(usedCred)
+                ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
+            if (fresh != null) {
                 box = fresh
                 sandbox.wake(usedCred, box)
                 hooks.onAccountUpdated(

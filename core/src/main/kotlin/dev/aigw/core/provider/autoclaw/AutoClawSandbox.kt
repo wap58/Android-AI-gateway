@@ -160,6 +160,19 @@ internal class AutoClawSandbox(
         return pick
     }
 
+    /**
+     * 申请一个新的沙箱并返回（用于「list 里那个已经死了」的情况）。
+     *
+     * ensure() 只在 list 为空时才 apply；但服务端回收沙箱后 list 里可能还挂着它，
+     * 于是永远轮不到 apply -> 一直 404。这里无条件申请，然后再 list 挑一个。
+     */
+    fun forceApply(credential: AutoClawCredential): Box? {
+        if (!apply(credential)) return null
+        val list = list(credential)
+        if (list.isEmpty()) return null
+        return list.firstOrNull { it.endTimestamp == 0L || it.endTimestamp > nowSeconds() } ?: list.first()
+    }
+
     // ------------------------------------------------------------------ 推理
 
     /**
