@@ -774,7 +774,9 @@ class GatewayHttpServer(
                     // 流式透传：在途许可要覆盖整个读流转发阶段，所有权交给 onClosed（流结束后释放），
                     // 先清空 pendingGate 以免循环级 finally 在 return 时提前释放。
                     pendingGate = null
-                    return streamResponse(stream, call, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, preprocessMs = preprocessMs, onFinished = { gateHandle.release() })
+                    return streamResponse(stream, call, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, preprocessMs = preprocessMs,
+                        onFinished = { gateHandle.release() },
+                        onStreamFailure = { cb.recordFailure() })
                 }
 
                 if (aggregated != null) {
@@ -862,6 +864,7 @@ class GatewayHttpServer(
         httpStatus: Int,
         preprocessMs: Long = 0L,
         onFinished: () -> Unit = {},
+        onStreamFailure: () -> Unit = {},
     ): NanoHTTPD.Response {
         val id = newCompletionId()
         // 上游计时起点：从这里到流全部结束，尽量贴近「上游自己的耗时」
@@ -912,6 +915,8 @@ class GatewayHttpServer(
             // 网关自身转发异常（非客户端断开）：需补一个错误帧 + [DONE]，
             // 否则客户端只看到一条没有 [DONE] 的截断流，会误判为网络异常。
             var gatewayError = false
+            // 上游在流中回了错误帧（rate limit 等）时的原文；非空表示已给它规范化输出过。
+            var upstreamError = ""
             // 每个非空行即时写出（输出仍是「每行补 \n\n」的规范帧）。
             // 曾把同一事件的多行攒到 8KB 再 flush 以减少小包，但那会让不发空行分隔的上游
             // 迟迟不出首字（客户端要等积满 8KB）——首字延迟优先级高于节省小包。
@@ -929,6 +934,27 @@ class GatewayHttpServer(
                             flushBatch(batch, writer)
                             continue
                         }
+                        // 先解析再看要不要写出：上游可能把错误以「数据帧」的形式塞进流里
+                        // （如 {"error":{"message":"...rate limit..."}}）。若先写出再解析，
+                        // 错误原文就原样透传给客户端了，客户端只会把它当异常糊在消息里。
+                        val chunk = runCatching { parseChunk(line) }.getOrNull()
+                        if (chunk?.error != null) {
+                            val err = chunk.error
+                            // 流已开始，无法换号/重试；但可以给它一个规范、可解析的结束帧。
+                            status = CallStatus.FAILED
+                            failure = err
+                            upstreamError = err
+                            rawLines.append(line)
+                            rawLines.append("\n")
+                            engine.logError("上游在流中回了错误帧（$providerId/$model）：${err.take(200)}")
+                            runCatching {
+                                writer.write("data: " + OpenAiApi.errorBody("upstream_error", err) + "\n\n")
+                                writer.write(SSE_DONE)
+                            }
+                            runCatching { onStreamFailure() }
+                            sawDone = true
+                            break
+                        }
                         if (line.startsWith("data:")) {
                             sawData = true
                             if (line.removePrefix("data:").trim() == "[DONE]") sawDone = true
@@ -942,15 +968,11 @@ class GatewayHttpServer(
                             firstTokenMs = System.currentTimeMillis() - upstreamStart
                             log("首字出站（$providerId/$model）：${System.currentTimeMillis() - startedAt}ms（其中上游 ${firstTokenMs}ms）")
                         }
-                        val chunk = runCatching { parseChunk(line) }.getOrNull() ?: continue
-                        chunk.usage?.let { usage = it }
-                        if (chunk.pointsConsumed > 0) pointsConsumed = chunk.pointsConsumed
-                        if (chunk.hasPayload) sawPayload = true
-                        chunk.error?.let {
-                            status = CallStatus.FAILED
-                            failure = it
-                        }
-                        collected.append(chunk.content)
+                        val parsed = chunk ?: continue
+                        parsed.usage?.let { usage = it }
+                        if (parsed.pointsConsumed > 0) pointsConsumed = parsed.pointsConsumed
+                        if (parsed.hasPayload) sawPayload = true
+                        collected.append(parsed.content)
                     }
                     // 上游没以空行收尾时的尾批
                     flushBatch(batch, writer)
@@ -1264,7 +1286,12 @@ class GatewayHttpServer(
             !delta?.stringOrNull("reasoning_content").isNullOrEmpty()
         return ChunkInfo(
             usage = usage,
-            error = obj.objOrNull("error")?.stringOrNull("message"),
+            // 错误形状不止一种：OpenAI 的 {"error":{"message":".."}}，以及上游原生
+            // {"code":4011,"message":".."} / {"code":4011,"msg":".."}（流中也能出现）。
+            error = obj.objOrNull("error")?.stringOrNull("message")
+                ?: obj.stringOrNull("message")?.takeIf { obj.longOrNull("code") != null && obj.longOrNull("code") != 0L }
+                ?: obj.stringOrNull("msg")?.takeIf { obj.longOrNull("code") != null && obj.longOrNull("code") != 0L },
+            code = obj.longOrNull("code") ?: obj.objOrNull("error")?.longOrNull("code") ?: 0L,
             content = content,
             hasPayload = hasPayload,
             // 绝大多数 chunk 不带积分字段：字符串预检跳过十几次 JSON 查找
@@ -1280,7 +1307,9 @@ class GatewayHttpServer(
             payload.contains("\"reasoning") ||
             payload.contains("\"usage\"") ||
             payload.contains("\"points\"") ||
-            payload.contains("\"error\"")
+            payload.contains("\"error\"") ||
+            // 上游原生错误帧：{"code":4011,"message":".."}（必须能被解析到，否则会被当正常帧透传）
+            payload.contains("\"code\"")
 
     private data class ChunkInfo(
         val usage: JsonObject?,
@@ -1288,6 +1317,7 @@ class GatewayHttpServer(
         val content: String,
         val hasPayload: Boolean,
         val pointsConsumed: Long,
+        val code: Long = 0L,
     )
 
     /**

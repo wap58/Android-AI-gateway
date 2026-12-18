@@ -168,4 +168,29 @@ class SseStreamTerminationTest {
         now += 1L
         assertTrue(writer.idleMillis() >= 15_000L)
     }
+
+    /** 上游在流中间回了一个错误帧（限流原文）：不能原样透传播给客户端。 */
+    private val upstreamErrorMidStream = buildString {
+        append("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",")
+        append("\"choices\":[{\"index\":0,\"delta\":{\"content\":\"第一段\"},\"finish_reason\":null}],\"usage\":null}\n\n")
+        append("data: {\"error\":{\"message\":\"We're sorry, your requests have exceeded the rate limit.\"}}\n\n")
+        append("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",")
+        append("\"choices\":[{\"index\":0,\"delta\":{\"content\":\"错误之后不该再有内容\"},\"finish_reason\":null}],\"usage\":null}\n\n")
+        append("data: [DONE]\n\n")
+    }
+
+    @Test
+    fun `流中出现错误帧时不原样透传且给出规范错误帧和 DONE`() {
+        withServer(upstreamErrorMidStream) { port ->
+            val raw = streamBody(port)
+            assertTrue(raw.contains("upstream_error"), "流中错误帧应转成 upstream_error：$raw")
+            assertFalse(
+                raw.contains("错误之后不该再有内容"),
+                "错误帧之后的后续内容必须中止（不再转发）：$raw",
+            )
+            assertTrue(raw.contains("第一段"), "错误帧之前的内容要继续保留：$raw")
+            assertEquals(1, raw.countOccurrences("[DONE]"), "实际流：$raw")
+            assertTrue(raw.trimEnd().endsWith("[DONE]"), "实际流：$raw")
+        }
+    }
 }
