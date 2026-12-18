@@ -30,10 +30,15 @@ import dev.aigw.app.ui.providers.ProviderUiRegistry
 /**
  * 已经没有免费额度、要沉到账号列表最下面的供应商。
  *
- * 用户在 2026-12-18 指定：Qoder、AutoClaw 这两家都没有免费分了。
- * 只影响账号页的显示顺序（[ProviderListScreen]），不动其它页面的分组顺序。
+ * 用户在 2026-12-18 指定：Qoder 已无免费分 → 沉底。
+ * AutoClaw 同日确认「新版连续签到卡片能领免费积分」→ 从沉底名单里拿掉，并上提两档。
  */
-private val SUNK_PROVIDER_IDS = setOf("qoder", "autoclaw")
+private val SUNK_PROVIDER_IDS = setOf("qoder")
+
+/**
+ * 要往上提两档的供应商（AutoClaw：能领免费积分后值得靠前）。
+ */
+private val LIFT_PROVIDER_IDS = listOf("autoclaw")
 
 /**
  * 供应商列表：每个供应商一张卡片（图标、说明、账号统计、启用开关），点进详情。
@@ -52,7 +57,15 @@ fun ProviderListScreen(
     //   只在这里做显示层排序，不动 state.providers 本身（别处按它分组的顺序不变）。
     val orderedProviders = remember(state.providers) {
         val (sunk, normal) = state.providers.partition { it.id in SUNK_PROVIDER_IDS }
-        normal + sunk
+        val base = normal.toMutableList()
+        // 上提：把指定供应商往前挪两档（不超过开头）
+        for (id in LIFT_PROVIDER_IDS) {
+            val idx = base.indexOfFirst { it.id == id }
+            if (idx < 0) continue
+            val target = (idx - 2).coerceAtLeast(0)
+            if (target != idx) base.add(target, base.removeAt(idx))
+        }
+        base + sunk
     }
     PageScaffold(
         title = "账号",

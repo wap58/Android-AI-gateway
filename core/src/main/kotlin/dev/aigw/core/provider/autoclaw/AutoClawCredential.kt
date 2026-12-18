@@ -16,12 +16,6 @@ internal data class AutoClawCredential(
     val userName: String = "",
     /** 登录来源区域：cn（国内站）/ intl（国际站）。决定 userapi 打哪个 host。 */
     val realm: String = AutoClawConstants.REALM_CN,
-    /** 沙箱 id：推理必须走 relay 的 proxy 子路径，没有它无法对话。 */
-    val sandboxId: String = "",
-    /** 沙箱端点（上游给的 wss 形式，用时归一化）。 */
-    val sandboxEndpoint: String = "",
-    /** 沙箱到期时间（秒）；0 表示未知。 */
-    val sandboxEnd: Long = 0L,
     /**
      * access token 到期时间（**秒**）；0 表示未知。
      *
@@ -46,9 +40,6 @@ internal data class AutoClawCredential(
         addProperty("userId", userId)
         addProperty("userName", userName)
         addProperty("realm", realm)
-        addProperty("sandboxId", sandboxId)
-        addProperty("sandboxEndpoint", sandboxEndpoint)
-        addProperty("sandboxEnd", sandboxEnd)
         addProperty("expiresAt", expiresAt)
         if (deviceId.isNotEmpty()) addProperty("deviceId", deviceId)
         // 兼容旧口径：参考实现同时写两套键，避免只认其中一套的读取方读空
@@ -78,9 +69,6 @@ internal data class AutoClawCredential(
                 deviceId = obj.str("deviceId"),
                 // 老凭证没有 realm：默认国内（登录只实现过国内站）
                 realm = obj.str("realm").ifEmpty { AutoClawConstants.REALM_CN },
-                sandboxId = obj.str("sandboxId"),
-                sandboxEndpoint = obj.str("sandboxEndpoint"),
-                sandboxEnd = obj.get("sandboxEnd")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
                 // 两套键都认，取较新的（与上游 3.4.1 一致）
                 expiresAt = maxOf(
                     obj.get("expiresAt")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,

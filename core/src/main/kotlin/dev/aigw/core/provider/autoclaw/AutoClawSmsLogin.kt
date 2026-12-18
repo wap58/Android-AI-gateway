@@ -141,26 +141,13 @@ internal class AutoClawSmsLogin(
         }
         hooks("AutoClaw 登录成功 uid=$uid")
 
-        // 登录后立刻准备沙箱：推理走 {relay}/proxy/{sandboxId}，没有沙箱无法对话。
-        // 失败不阻断登录（首次申请可能较慢），对话时会再 ensure 一次。
-        val box = runCatching { AutoClawSandbox { hooks(it) }.ensure(credential) }.getOrNull()
-        val finalCred = if (box != null) {
-            hooks("AutoClaw 沙箱就绪 ${box.id}")
-            credential.copy(
-                sandboxId = box.id,
-                sandboxEndpoint = box.endpoint,
-                sandboxEnd = box.endTimestamp,
-            )
-        } else {
-            hooks("AutoClaw 沙箱暂未就绪，对话时会重试")
-            credential
-        }
-
+        // ★ 对话已改直连桌面端 LLM 域（/autoclaw-proxy/proxy/autoclaw/v1/chat/completions），
+        //   不再依赖云端沙箱 → 登录时不再申请 sandbox（旧的 650001 空账户就是这个坑）。
         return ProviderAccount(
             providerId = AutoClawConstants.ID,
             uid = uid,
             nickname = credential.userName,
-            secret = finalCred.toSecret(),
+            secret = credential.toSecret(),
         )
     }
 

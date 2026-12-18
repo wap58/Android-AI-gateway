@@ -67,12 +67,7 @@ internal object AutoClawConstants {
     const val APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
 
     /**
-     * 客户端版本号，服务端会校验；跟随官方客户端。
-     *
-     * ★ 这个值同时是**模型目录的版本门控**（参考实现实测 2026-09-22）：
-     *   低于 1.18.5 时 `/autoclaw-model-config` 只下发 3~4 条（缺 zai_glm-5.3-flash
-     *   与 tdpsk 那两条）；补到 1.18.5 才给全量。客户端自动更新后这里会过时，
-     *   症状是「目录少了几条」而不是报错。
+     * 客户端版本号（模型目录的版本门控：低于 1.18.5 只下发 3~4 条、缺 flash 系列）。
      */
     const val CLIENT_VERSION = "1.18.5"
 
@@ -85,12 +80,6 @@ internal object AutoClawConstants {
 
     /** 旧刷新端点：`refresh` 返回 400002（签名校验失败）时降级重试。 */
     const val PATH_REFRESH_LEGACY = "/userapi/v1/agent-refresh"
-    const val PATH_TASK_COMPLETE = "$USER_API/autoclaw-proxy/proxy/autoclaw-task-complete"
-    const val PATH_NEWBIE_TOKEN = "$USER_API/autoclaw-proxy/proxy/autoclaw-newbie-guide/token"
-    const val PATH_PROMOTION_REWARD = "$USER_API/autoclaw-proxy/proxy/autoclaw-promotion-reward"
-
-    /** 签到任务 id（官方「每日签到」）。 */
-    const val TASK_DAILY_SIGNIN = "daily_signin"
 
     // ------------------------------------------------------------------ 2026-12 新旧交替的签到/活动端点
     //
