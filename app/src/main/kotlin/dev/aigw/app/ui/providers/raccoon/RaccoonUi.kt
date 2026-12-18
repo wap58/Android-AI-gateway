@@ -26,8 +26,6 @@ import androidx.compose.ui.unit.dp
 import com.google.gson.JsonObject
 import dev.aigw.app.ui.ChoiceChip
 import dev.aigw.app.ui.OutlineActionButton
-import dev.aigw.app.ui.PointsBillRow
-import dev.aigw.app.ui.PointsBillsHint
 import dev.aigw.app.ui.SectionCard
 import dev.aigw.app.ui.SectionLabel
 import dev.aigw.app.ui.providers.ProviderUi
@@ -141,34 +139,16 @@ object RaccoonUi : ProviderUi {
     }
 
     /**
-     * 积分明细：逐笔展示最近收支（每日赠送 / 桌面端登录奖励 / 消耗都在这条流里）。
+     * 积分明细（可折叠）：逐笔展示最近收支（每日赠送 / 桌面端登录奖励 / 消耗都在这条流里）。
      *
      * 余额只说「还剩多少」，看不出「签到到底发没发」；明细才能回答这个问题。
+     * 折叠逻辑在 [dev.aigw.app.ui.PointsBillsSection]（与额度中心共用）。
      */
     @Composable
     private fun PointsBillsSection(status: AccountStatus, actions: ProviderUiActions) {
-        val view = actions.pointsBillsOf(id, status.uid)
-        LaunchedEffect(status.uid) {
-            if (view == null) actions.onLoadPointsBills(id, status.uid)
-        }
-
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("积分明细")
-            Icon(
-                Icons.Filled.Refresh,
-                contentDescription = "刷新积分明细",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .clickable { actions.onLoadPointsBills(id, status.uid) }
-                    .padding(start = 8.dp, top = 2.dp, bottom = 2.dp, end = 2.dp),
-            )
-        }
-
-        when {
-            view == null -> PointsBillsHint("正在加载积分明细…")
-            view.error.isNotEmpty() -> PointsBillsHint("加载失败：${view.error}", error = true)
-            view.bills.isEmpty() -> PointsBillsHint("暂无积分明细")
-            else -> for (bill in view.bills) PointsBillRow(bill)
-        }
+        dev.aigw.app.ui.PointsBillsSection(
+            view = actions.pointsBillsOf(id, status.uid),
+            onLoad = { actions.onLoadPointsBills(id, status.uid) },
+        )
     }
 }

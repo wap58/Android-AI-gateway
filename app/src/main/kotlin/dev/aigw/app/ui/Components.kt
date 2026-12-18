@@ -25,6 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -675,6 +678,77 @@ fun PointsBillRow(bill: dev.aigw.core.provider.PointsBill, modifier: Modifier = 
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
         )
+    }
+}
+
+/**
+ * 可折叠的积分明细区块（默认折叠，只显示条数 + 展开/收起）。
+ *
+ * 用户的抱怨（2026-12-18）：每日 300 + 到期清零两天一条，几十行把账号卡撑到几屏长，
+ * 底下别的内容全被顶下去。折叠后标题行一句「共 N 笔」，点一下才展开。
+ *
+ * 两处共用：小浣熊账号卡（[RaccoonUi.PointsBillsSection]）与额度中心（[CreditCenterScreen]）。
+ * [view] 为 null 表示还没拉到（自动触发一次 [onLoad]）。
+ */
+@Composable
+fun PointsBillsSection(
+    view: dev.aigw.core.provider.PointsBillListView?,
+    onLoad: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String = "积分明细",
+) {
+    // 记住展开状态：换账号/刷新后保持用户的选择（key 由调用方的 rememberSaveable 外置也可）
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(view == null) { if (view == null) onLoad() }
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                contentDescription = if (expanded) "收起积分明细" else "展开积分明细",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            SectionLabel(title)
+            Text(
+                text = when {
+                    view == null -> "加载中…"
+                    view.error.isNotEmpty() -> "加载失败"
+                    else -> "共 ${view.bills.size} 笔"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Box(Modifier.weight(1f))
+            Text(
+                text = if (expanded) "收起" else "展开",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            // 刷新按钮仍然独立可点（不触发折叠）
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = "刷新积分明细",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clickable { onLoad() }
+                    .padding(start = 2.dp),
+            )
+        }
+        if (expanded) {
+            when {
+                view == null -> PointsBillsHint("正在加载积分明细…")
+                view.error.isNotEmpty() -> PointsBillsHint("加载失败：${view.error}", error = true)
+                view.bills.isEmpty() -> PointsBillsHint("暂无积分明细")
+                else -> for (bill in view.bills) PointsBillRow(bill)
+            }
+        }
     }
 }
 
