@@ -82,28 +82,34 @@ internal object LingxiToolBridge {
 
     /**
      * 消息规整：
+     * - `content` 是数组的（`[{type:text,...}]` / 图片 part）一律**拍平成字符串** ——
+     *   2026-12-18 实测：桌面端上游对数组形态的 content 回 400「参数错误」，
+     *   哪怕里面全是 text；我们之前只把图片 part 换成文字、content 仍是数组 → 还是 400。
      * - `tool_calls[].function.arguments` 必须是 **JSON 字符串**（对象会 400）
-     * - 内联图片 parts 换成文字
      */
     fun normalizeMessages(messages: JsonArray): JsonArray {
         val out = JsonArray()
         for (el in messages) {
             val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val copy = m.deepCopy()
-            // 图片降级
             val content = copy.get("content")
             if (content != null && content.isJsonArray) {
-                val arr = content.asJsonArray
-                for (i in 0 until arr.size()) {
-                    val p = arr[i].takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val sb = StringBuilder()
+                for (part in content.asJsonArray) {
+                    val p = part.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                     val type = p.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                     if (type in IMAGE_PARTS) {
-                        arr.set(i, JsonObject().apply {
-                            addProperty("type", "text")
-                            addProperty("text", IMAGE_NOTE)
-                        })
+                        if (sb.isNotEmpty()) sb.append('\n')
+                        sb.append(IMAGE_NOTE)
+                        continue
+                    }
+                    val t = p.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                    if (t.isNotEmpty()) {
+                        if (sb.isNotEmpty()) sb.append('\n')
+                        sb.append(t)
                     }
                 }
+                copy.addProperty("content", sb.toString())
             }
             // tool_calls arguments 串化
             val calls = copy.get("tool_calls")

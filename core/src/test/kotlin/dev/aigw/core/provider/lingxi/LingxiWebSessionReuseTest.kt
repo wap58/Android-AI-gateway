@@ -43,15 +43,38 @@ class LingxiWebSessionReuseTest {
     }
 
     @Test
-    fun `工具轮（新增里有 tool 结果）不复用`() {
+    fun `工具轮同样复用会话，只补发 tool 结果与新 user（跳过 assistant）`() {
         val p = LingxiProvider()
         p.rememberWebSession("u3", "sess-3", reuse = false, msgs = arr(msg("user", "查一下")), total = 1)
         val withTool = arr(
             msg("user", "查一下"),
             msg("assistant", "我调工具"),
             msg("tool", "结果"),
+            msg("user", "继续"),
         )
-        assertNull(p.reusableSlice("u3", withTool))
+        val slice = p.reusableSlice("u3", withTool)
+        assertTrue(slice != null, "工具轮应复用同一个会话")
+        assertEquals(2, slice!!.size())
+        assertEquals("tool", slice[0].asJsonObject.get("role").asString)
+        assertEquals("user", slice[1].asJsonObject.get("role").asString)
+    }
+
+    @Test
+    fun `system 提示变动不影响复用（不参与指纹）`() {
+        val p = LingxiProvider()
+        p.rememberWebSession(
+            "u4", "sess-4", reuse = false,
+            msgs = arr(msg("system", "旧 system"), msg("user", "第一问")), total = 2,
+        )
+        val next = arr(
+            msg("system", "新 system（记忆注入/时间变了）"),
+            msg("user", "第一问"),
+            msg("assistant", "第一答"),
+            msg("user", "第二问"),
+        )
+        val slice = p.reusableSlice("u4", next)
+        assertTrue(slice != null, "system 变化不该导致新建会话")
+        assertEquals("第二问", slice!![0].asJsonObject.get("content").asString)
     }
 
     @Test

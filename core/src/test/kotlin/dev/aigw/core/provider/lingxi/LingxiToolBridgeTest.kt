@@ -53,8 +53,10 @@ class LingxiToolBridgeTest {
             .getAsJsonObject("function").get("arguments")
         assertTrue(args.isJsonPrimitive)
         assertEquals("{\"a\":1}", args.asString)
-        val content = out[1].asJsonObject.getAsJsonArray("content")
-        assertEquals("text", content[0].asJsonObject.get("type").asString)
+        // content 数组必须被拍平成字符串（上游对数组形态 content 回 400 参数错误）
+        val content = out[1].asJsonObject.get("content")
+        assertTrue(content.isJsonPrimitive, "content 应拍平为字符串")
+        assertTrue(content.asString.contains("不支持图片"), "图片占位文字要在：${content.asString}")
     }
 
     @Test

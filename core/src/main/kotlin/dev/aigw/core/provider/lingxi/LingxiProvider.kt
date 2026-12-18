@@ -120,9 +120,18 @@ class LingxiProvider(
     )
 
     private val webSessions = java.util.concurrent.ConcurrentHashMap<String, WebSession>()
+    /**
+     * 前 [count] 条消息的指纹（用于判断是否还是同一段对话）。
+     *
+     * ★ 跳过 system/developer 条：系统提示会被客户端随时改写（记忆注入、时间戳、SOUL 变更），
+     *   算进去会让「同一段对话」频繁判成换了话题 → 每次新建 session（用户看到一堆「未命名任务」）。
+     */
     private fun prefixHash(msgs: com.google.gson.JsonArray, count: Int): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         for (i in 0 until count.coerceAtMost(msgs.size())) {
+            val m = runCatching { msgs.get(i).asJsonObject }.getOrNull()
+            val role = m?.get("role")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            if (role == "system" || role == "developer") continue
             digest.update(msgs.get(i).toString().toByteArray(Charsets.UTF_8))
             digest.update(0)
         }
@@ -417,33 +426,29 @@ class LingxiProvider(
     }
 
     /**
-     * 判断这一轮能不能沿用缓存 session。
+     * 判断这一轮能不能沿用缓存 session，并给出「这轮要补发的新增消息」。
      *
-     * 可复用条件：
-     * - 该账号有缓存 session；
-     * - 缓存时记录的前缀指纹与当前 messages 的前 [sentCount] 条一致（同一条对话，没换话题/没被截断）；
-     * - 新增部分（`msgs[sentCount..]`）去掉开头的 assistant 消息（那是服务端自己刚说的，
-     *   不用回发）之后**只剩 user 消息** —— 有 tool 结果/别的角色就说明是工具轮再入，
-     *   服务端记忆跟客户端对不上，宁可新开会话发完整历史。
+     * ★ 2026-12-18 修：上一版要求「新增部分只能是 user 消息」，结果**每次工具轮**
+     *   （新增里有 assistant 的 tool_calls / tool 结果）都判成不可复用 → 新开会话
+     *   → 用户网页上每问一句就多一个「未命名任务」，且服务端记忆断掉。
      *
-     * @return 可复用时返回「只含新增 user 消息」的数组；否则 null（调用方新建会话 + 发全history）。
+     * 现在的规则：
+     * - 有缓存 session 且前 [sentCount] 条的指纹一致（同一条对话、没换话题）→ 复用；
+     * - 新增部分里 **跳过 assistant**（那是服务端自己说的，它记得），
+     *   把 tool 结果 / user 消息作为这一轮的补充发上去；
+     * - 新增为空（没有新东西可发）→ 不可复用，新开会话。
+     *
+     * @return 可复用时返回「要补发的新增消息」数组；否则 null（调用方新建会话 + 发全历史）。
      */
     internal fun reusableSlice(uid: String, msgs: com.google.gson.JsonArray?): com.google.gson.JsonArray? {
         val s = webSessions[uid] ?: return null
         if (msgs == null || msgs.size() <= s.sentCount || s.sentCount <= 0) return null
         if (prefixHash(msgs, s.sentCount) != s.prefixHash) return null
-        var i = s.sentCount
-        // 跳过服务端自己产出的 assistant 消息
-        while (i < msgs.size()) {
-            val role = runCatching { msgs.get(i).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
-            if (role == "assistant") i++ else break
-        }
-        if (i >= msgs.size()) return null
         val out = com.google.gson.JsonArray()
-        for (j in i until msgs.size()) {
-            val role = runCatching { msgs.get(j).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
-            if (role != "user") return null
-            out.add(msgs.get(j))
+        for (i in s.sentCount until msgs.size()) {
+            val role = runCatching { msgs.get(i).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
+            if (role == "assistant") continue  // 服务端自己说过的，不重复发
+            out.add(msgs.get(i))
         }
         return if (out.size() == 0) null else out
     }
