@@ -1,0 +1,247 @@
+package dev.aigw.core.provider.doubaowork
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import java.io.BufferedReader
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+
+/**
+ * 豆包工作 SSE → OpenAI `chat.completion.chunk` 字节流。
+ *
+ * 上游事件形状（对照 `doubaowork2api/transport.py` + `upstream_text.py`）：
+ * ```
+ * event: STREAM_MSG_NOTIFY / CHUNK_DELTA / FULL_MSG_NOTIFY / SSE_REPLY_END
+ * data: {json}
+ * ```
+ * - `CHUNK_DELTA`：`text` 是增量；`_thinking:true` 表示推理
+ * - 其它：`content.content_block[]` / `patch_op[].patch_value.content_block[]` 里
+ *   `block_type=10000` 的 `text_block.text` 是快照，需对账成增量
+ * - `SSE_REPLY_END` 带 `end_type=3` 表示完成
+ *
+ * 工具桥：客户端带 tools 时，正文在流结束前缓冲，按 JSON 信封解析成 tool_calls。
+ */
+internal class DoubaoWorkSseTransformer(
+    private val source: InputStream,
+    private val model: String,
+    private val allowedNames: Set<String> = emptySet(),
+    private val toolBridge: Boolean = false,
+    private val onClose: () -> Unit = {},
+) {
+
+    private val pipeOut = PipedOutputStream()
+    private val pipeIn = PipedInputStream(pipeOut, 64 * 1024)
+
+    @Volatile
+    private var closed = false
+
+    /** 工具桥：直接攒缓冲（不流式吐），结束时统一解析。 */
+    private val buffered = StringBuilder()
+    /** 已发正文（非工具桥时的流式输出）。 */
+    private val collected = StringBuilder()
+    private val collectedReasoning = StringBuilder()
+    private var sawToolCall = false
+    /** 已向上游报了错误（流内业务错误）：不再发后续内容，也不再补 finish 帧。 */
+    private var sawError = false
+
+    fun close() {
+        closed = true
+        runCatching { pipeOut.close() }
+        runCatching { source.close() }
+        onClose()
+    }
+
+    fun start(): InputStream {
+        val t = Thread({ pump() }, "doubaowork-sse")
+        t.isDaemon = true
+        t.start()
+        return pipeIn
+    }
+
+    /**
+     * 非流式聚合：把已收到的 chunk 拼成 `chat.completion` JSON。
+     * 需在流结束后调用（pump 已结束）。
+     */
+    fun aggregate(): String {
+        val content = collected.toString()
+        val msg = JsonObject().apply {
+            addProperty("role", "assistant")
+            addProperty("content", content)
+            if (collectedReasoning.isNotEmpty()) addProperty("reasoning_content", collectedReasoning.toString())
+            if (sawToolCall) {
+                val parsed = DoubaoWorkProtocol.parseToolEnvelope(buffered.toString(), allowedNames)
+                if (parsed.calls.size() > 0) add("tool_calls", parsed.calls)
+            }
+        }
+        return JsonObject().apply {
+            addProperty("id", "chatcmpl-db")
+            addProperty("object", "chat.completion")
+            addProperty("created", System.currentTimeMillis() / 1000)
+            addProperty("model", model)
+            add("choices", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("index", 0)
+                    add("message", msg)
+                    addProperty("finish_reason", if (sawToolCall) "tool_calls" else "stop")
+                })
+            })
+        }.toString()
+    }
+
+    private fun pump() {
+        val parser = DoubaoWorkProtocol.TextParser()
+        try {
+            BufferedReader(InputStreamReader(source, Charsets.UTF_8)).use { reader ->
+                var eventName = ""
+                val dataLines = ArrayList<String>()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("event:") -> eventName = line.substring(6).trim()
+                        line.startsWith("data:") -> dataLines.add(line.substring(5).trimStart())
+                        line.isBlank() -> {
+                            if (dataLines.isNotEmpty()) {
+                                handleEvent(eventName, dataLines.joinToString("\n"), parser)
+                                dataLines.clear()
+                            }
+                            eventName = ""
+                        }
+                        else -> Unit
+                    }
+                }
+                if (dataLines.isNotEmpty()) handleEvent(eventName, dataLines.joinToString("\n"), parser)
+            }
+        } catch (_: Throwable) {
+            // 中途断开：保留已收内容
+        } finally {
+            finishTurn()
+            runCatching { pipeOut.close() }
+            runCatching { source.close() }
+            onClose()
+        }
+    }
+
+    private fun handleEvent(eventName: String, raw: String, parser: DoubaoWorkProtocol.TextParser) {
+        if (closed || sawError) return
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed == "{}" || trimmed == "[DONE]") return
+        val o = runCatching { JsonParser.parseString(trimmed).asJsonObject }.getOrNull() ?: return
+        if (eventName.isNotEmpty()) o.addProperty("_event", eventName)
+        // 错误码
+        DoubaoWorkProtocol.classifyBodyError(o)?.let { err ->
+            emitError(err.kind, err.message, err.code)
+            sawError = true
+            return
+        }
+        val fragments = parser.feed(o)
+        for ((kind, text) in fragments) {
+            if (text.isEmpty()) continue
+            if (kind == "reasoning") {
+                collectedReasoning.append(text)
+                if (!toolBridge) emitDelta("reasoning_content", text, null)
+            } else {
+                if (toolBridge) buffered.append(text)
+                else {
+                    collected.append(text)
+                    emitDelta("content", text, null)
+                }
+            }
+        }
+    }
+
+    private fun finishTurn() {
+        if (closed) return
+        if (sawError) {
+            write("data: [DONE]\n\n")
+            return
+        }
+        if (toolBridge) {
+            val raw = buffered.toString()
+            val parsed = DoubaoWorkProtocol.parseToolEnvelope(raw, allowedNames)
+            if (parsed.calls.size() > 0) {
+                sawToolCall = true
+                val arr = JsonArray()
+                for ((i, call) in parsed.calls.withIndex()) {
+                    val c = call.asJsonObject
+                    arr.add(JsonObject().apply {
+                        addProperty("index", i)
+                        addProperty("id", c.get("id")?.asString ?: "call_db_$i")
+                        addProperty("type", "function")
+                        add("function", c.getAsJsonObject("function"))
+                    })
+                }
+                emitToolCalls(arr)
+            }
+            // 信封外还有正文
+            val visible = if (sawToolCall) parsed.text else raw
+            if (visible.isNotEmpty()) {
+                collected.append(visible)
+                emitDelta("content", visible, null)
+            }
+        }
+        emitDelta(null, "", if (sawToolCall) "tool_calls" else "stop")
+        write("data: [DONE]\n\n")
+    }
+
+    private fun emitToolCalls(arr: JsonArray) {
+        val chunk = JsonObject().apply {
+            addProperty("id", "chatcmpl-db")
+            addProperty("object", "chat.completion.chunk")
+            addProperty("created", System.currentTimeMillis() / 1000)
+            addProperty("model", model)
+            add("choices", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("index", 0)
+                    add("delta", JsonObject().apply { add("tool_calls", arr) })
+                    add("finish_reason", com.google.gson.JsonNull.INSTANCE)
+                })
+            })
+        }
+        write("data: $chunk\n\n")
+    }
+
+    private fun emitDelta(field: String?, text: String, finishReason: String?) {
+        val delta = JsonObject().apply {
+            if (field != null && text.isNotEmpty()) addProperty(field, text)
+        }
+        val chunk = JsonObject().apply {
+            addProperty("id", "chatcmpl-db")
+            addProperty("object", "chat.completion.chunk")
+            addProperty("created", System.currentTimeMillis() / 1000)
+            addProperty("model", model)
+            add("choices", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("index", 0)
+                    add("delta", delta)
+                    if (finishReason == null) add("finish_reason", com.google.gson.JsonNull.INSTANCE)
+                    else addProperty("finish_reason", finishReason)
+                })
+            })
+        }
+        write("data: $chunk\n\n")
+    }
+
+    private fun emitError(kind: String, message: String, code: String) {
+        val errFrame = JsonObject().apply {
+            add("error", JsonObject().apply {
+                addProperty("message", message)
+                addProperty("type", "upstream_error")
+                addProperty("code", code.ifEmpty { kind })
+            })
+        }
+        write("data: $errFrame\n\n")
+    }
+
+    private fun write(s: String) {
+        if (closed) return
+        runCatching {
+            val out: OutputStream = pipeOut
+            out.write(s.toByteArray(Charsets.UTF_8))
+            out.flush()
+        }
+    }
+}

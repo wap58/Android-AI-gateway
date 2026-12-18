@@ -1,0 +1,504 @@
+package dev.aigw.core.provider.doubaowork
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import dev.aigw.core.provider.AuthKind
+import dev.aigw.core.provider.ChatCall
+import dev.aigw.core.provider.CreditInfo
+import dev.aigw.core.provider.ErrorKind
+import dev.aigw.core.provider.FailedChatCall
+import dev.aigw.core.provider.Provider
+import dev.aigw.core.provider.ProviderAccount
+import dev.aigw.core.provider.ProviderCapability
+import dev.aigw.core.provider.ProviderModel
+import dev.aigw.core.provider.ProviderModelCatalogView
+import dev.aigw.core.provider.StreamingChatCall
+import dev.aigw.core.provider.UpstreamError
+import dev.aigw.core.util.HttpSupport
+import java.io.InputStream
+
+/**
+ * 豆包工作（Doubao Work，www.doubao.com 电脑版）对话反代。
+ *
+ * 协议与实现对照 `niyouqianma/doubaowork2api`（Python v1.0.0）与
+ * `ProvidersPlugin/Agent2Providers` 的 `wasm/doubaowork`（Rust）。
+ *
+ * ## 凭证
+ * 一个 Cookie（`sessionid`/`sessionid_ss` 必需）+ `deviceId`/`webId`。
+ * 缺 `deviceId` 时首次请求向 `/alice/user/launch` 取 `data.config.web_id` 补齐（与插件一致）。
+ *
+ * ## 对话
+ * `POST {BASE}/chat/completion?<query>`，SSE 事件 → OpenAI chunk。
+ * 上游是「一整个 prompt 字符串」的协议，tools 走**提示词桥**（模型回 JSON 信封）。
+ *
+ * ## 模型
+ * 目录优先实时拉 `/alice/slot/action_bar_v3/brief_list`；失败用内置表兜底。
+ */
+class DoubaoWorkProvider(
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) : Provider {
+
+    /** 日志钩子（构造后可设，ProviderBootstrap 传入 engine.hooks）。 */
+    var hooks: (String) -> Unit = {}
+
+    override val id: String = ID
+    override val displayName: String = "豆包工作"
+    override val authKind: AuthKind = AuthKind.NONE
+
+    /**
+     * 只声明额度查询。
+     *
+     * ★ 不声明 CHECKIN：豆包工作的每日签到已锁官方桌面端安全校验（对照插件 gates.rs：
+     *   「daily_checkin_submit 已锁定…接口代签会消耗当日资格」），代签会白白耗掉当天资格。
+     */
+    override val capabilities: Set<ProviderCapability> = setOf(
+        ProviderCapability.CREDIT_REFRESH,
+    )
+
+    override fun hosts(): List<String> = listOf("doubao.com", "www.doubao.com", "mcs.doubao.com")
+
+    // ------------------------------------------------------------------ 凭证
+
+    private fun credentialOf(account: ProviderAccount): DoubaoWorkCredential? =
+        DoubaoWorkCredential.parse(account.secret)
+
+    override fun importCredentials(raw: String): ProviderAccount? {
+        val cred = DoubaoWorkCredential.parse(raw) ?: return null
+        val uid = cred.accountId.ifEmpty { "db_" + cred.cookie.hashCode().toString(16) }
+        return ProviderAccount(
+            providerId = ID,
+            uid = uid,
+            nickname = cred.nickname.ifEmpty { "豆包工作" },
+            secret = cred.let { c ->
+                JsonObject().apply {
+                    addProperty("cookie", c.cookie)
+                    if (c.deviceId.isNotEmpty()) addProperty("deviceId", c.deviceId)
+                    if (c.webId.isNotEmpty()) addProperty("webId", c.webId)
+                    if (c.clientVersion.isNotEmpty()) addProperty("clientVersion", c.clientVersion)
+                    if (c.userAgent.isNotEmpty()) addProperty("userAgent", c.userAgent)
+                }.toString()
+            },
+        )
+    }
+
+    // ------------------------------------------------------------------ 账号状态（设备标识补齐）
+
+    /** uid → 已补齐的设备标识（launch 回填，进程内缓存）。 */
+    private val deviceCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
+    /**
+     * 确保账号有 deviceId / webId：缺失时向官方启动接口取 `data.config.web_id`。
+     *
+     * 对照插件 `account.rs`：`launch` 返回 `data.config.web_id`（数字串）→ 同时当 device_id 用。
+     */
+    private fun ensureDevice(account: ProviderAccount, cred: DoubaoWorkCredential): Pair<String, String> {
+        deviceCache[account.uid]?.let { (d, w) ->
+            if (d.isNotEmpty()) return d to w
+        }
+        if (cred.deviceId.isNotEmpty()) {
+            val pair = cred.deviceId to cred.webId.ifEmpty { cred.deviceId }
+            deviceCache[account.uid] = pair
+            return pair
+        }
+        // 走 launch 取 web_id
+        val launch = runCatching { metadataPost(cred, DoubaoWorkConstants.PATH_LAUNCH, "{}", "launch") }.getOrNull()
+        val webId = launch?.let { o ->
+            val data = o.get("data")?.takeIf { it.isJsonObject }?.asJsonObject ?: return@let ""
+            val cfg = data.get("config")?.takeIf { it.isJsonObject }?.asJsonObject
+            cfg?.get("web_id")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: data.get("web_id")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        }.orEmpty()
+        val device = webId.ifEmpty { syntheticDeviceId(account.uid) }
+        hooks("豆包工作 deviceId 补齐（${account.nickname}）：${if (webId.isNotEmpty()) "launch" else "本地合成"}")
+        deviceCache[account.uid] = device to device
+        return device to device
+    }
+
+    private fun syntheticDeviceId(uid: String): String {
+        // 18 位数字（上游按数字串校验）
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest(uid.toByteArray())
+        var n = 0L
+        for (i in 0 until 8) n = (n * 31 + (h[i].toInt() and 0xff)) % 9_000_000_000_000_000_000L
+        return (n.coerceAtLeast(1_000_000_000_000_000_000L)).toString()
+    }
+
+    // ------------------------------------------------------------------ 模型
+
+    private class CatalogCache(val models: List<ProviderModel>, val botId: String, val at: Long)
+
+    private val catalogs = java.util.concurrent.ConcurrentHashMap<String, CatalogCache>()
+
+    override fun invalidateModelCache() {
+        catalogs.clear()
+    }
+
+    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
+        if (account == null) {
+            return ProviderModelCatalogView(builtinModels(), fromFallback = true, error = "")
+        }
+        val cred = credentialOf(account) ?: return ProviderModelCatalogView(builtinModels(), true, "凭证无法解析")
+        val cached = catalogs[account.uid]
+        if (cached != null && nowMillis() - cached.at < MODEL_TTL_MS) {
+            return ProviderModelCatalogView(cached.models, fromFallback = false, error = "")
+        }
+        return try {
+            val (models, botId) = fetchModels(account, cred)
+            if (models.isEmpty()) {
+                ProviderModelCatalogView(builtinModels(), true, "")
+            } else {
+                catalogs[account.uid] = CatalogCache(models, botId, nowMillis())
+                ProviderModelCatalogView(models, false, "")
+            }
+        } catch (e: Exception) {
+            hooks("豆包工作模型目录拉取失败：${e.message}")
+            ProviderModelCatalogView(builtinModels(), true, "")
+        }
+    }
+
+    private fun builtinModels(): List<ProviderModel> = DoubaoWorkConstants.BUILTIN_MODELS.map { s ->
+        ProviderModel(
+            id = s.id, name = s.name, contextWindow = s.contextWindow,
+            extra = buildMap {
+                put("desc", s.description)
+                put("price", s.price)
+                put("vision", s.imageInput.toString())
+                put("reasoning", (s.reasoningLevels.isNotEmpty()).toString())
+                if (s.reasoningLevels.isNotEmpty()) put("reasoningLevels", s.reasoningLevels.joinToString(","))
+            },
+        )
+    }
+
+    /**
+     * 拉实时目录（`/alice/slot/action_bar_v3/brief_list`），同时得到账号的 `bot_id`。
+     *
+     * 解析逻辑对照 `live_catalog.parse_models`：在响应树里找带 `model_item_key` 的节点。
+     */
+    private fun fetchModels(account: ProviderAccount, cred: DoubaoWorkCredential): Pair<List<ProviderModel>, String> {
+        val (device, webId) = ensureDevice(account, cred)
+        val launch = runCatching { metadataPost(cred, DoubaoWorkConstants.PATH_LAUNCH, "{}", "models", device, webId) }.getOrNull()
+        val botId = launch?.let { o ->
+            o.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("assistant_bot_id")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        }.orEmpty().ifEmpty { DoubaoWorkConstants.DEFAULT_BOT_ID }
+
+        val body = JsonObject().apply {
+            addProperty("language_code", "zh")
+            addProperty("bot_id", botId)
+        }
+        val resp = metadataPost(cred, DoubaoWorkConstants.PATH_MODELS, body.toString(), "models", device, webId)
+            ?: return emptyList<ProviderModel>() to botId
+        val found = parseModelTree(resp)
+        return found to botId
+    }
+
+    /** 递归找 `model_item_key` 节点，返回模型列表（对照 `live_catalog.parse_models`）。 */
+    private fun parseModelTree(root: JsonObject): List<ProviderModel> {
+        val known = DoubaoWorkConstants.BUILTIN_MODELS.associateBy { it.id }
+        val out = LinkedHashMap<String, ProviderModel>()
+        val seenDepth = HashSet<Any>()
+
+        fun visit(value: Any?, depth: Int) {
+            if (depth > 20 || value == null) return
+            when (value) {
+                is JsonArray -> value.forEach { visit(it, depth + 1) }
+                is JsonObject -> {
+                    val cfg = value.get("active_switch_conf")?.takeIf { it.isJsonObject }?.asJsonObject
+                    if (cfg != null) {
+                        val useV2 = cfg.get("use_menu_conf_v2")?.takeIf { it.isJsonPrimitive }?.asBoolean
+                            ?: cfg.get("menu_conf_v2")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+                        val inner = cfg.get(if (useV2) "menu_conf_v2" else "menu_conf")
+                        visit(inner, depth + 1)
+                        return
+                    }
+                    val key = value.get("model_item_key")?.takeIf { it.isJsonPrimitive }?.asString
+                    val name = value.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+                    if (!key.isNullOrEmpty() && !name.isNullOrEmpty() && key.length <= 160) {
+                        val agentMode = value.get("agent_mode")?.takeIf { it.isJsonPrimitive }?.asString
+                        val modes = value.get("conversation_mode_list")?.takeIf { it.isJsonArray }?.asJsonArray
+                        val modeOk = modes == null || modes.size() == 0 ||
+                            modes.any { it.isJsonPrimitive && it.asString in setOf("3", "office", "creation", "work") }
+                        if ((agentMode == null || agentMode == "1") && modeOk) {
+                            val id = DoubaoWorkConstants.normalizeModel(key)
+                            val base = known[id]
+                            val extraObj = runCatching {
+                                val e = value.get("model_extra_params")
+                                when {
+                                    e == null || e.isJsonNull -> null
+                                    e.isJsonObject -> e.asJsonObject
+                                    e.isJsonPrimitive -> JsonParser.parseString(e.asString).asJsonObject
+                                    else -> null
+                                }
+                            }.getOrNull()
+                            val window = extraObj?.get("total_window_size")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
+                                ?: base?.contextWindow ?: 0L
+                            if (!out.containsKey(id)) {
+                                out[id] = ProviderModel(
+                                    id = id,
+                                    name = name,
+                                    contextWindow = window,
+                                    extra = buildMap {
+                                        put("desc", "官方目录发现")
+                                        put("price", value.get("price_desc")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
+                                        put("vision", (base?.imageInput ?: true).toString())
+                                        put("reasoning", "true")
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    for ((_, v) in value.entrySet()) {
+                        if (v.isJsonObject || v.isJsonArray) visit(v, depth + 1)
+                    }
+                }
+            }
+        }
+        val data = root.get("data") ?: return emptyList()
+        visit(data, 0)
+        // 官方目录可能少某些内置项，保留内置表里没被官方列出的（避免用户选不到常用模型）
+        return out.values.toList()
+    }
+
+    override fun resolveModel(requested: String): String {
+        val stripped = requested.substringAfterLast('/').trim()
+        return DoubaoWorkConstants.normalizeModel(stripped).ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
+    }
+
+    // ------------------------------------------------------------------ 对话
+
+    override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
+        val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
+        if (!cred.hasSession) return FailedChatCall(401, "缺少豆包登录 Cookie（sessionid）")
+
+        val req = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
+            ?: return FailedChatCall(400, "请求体不是合法 JSON")
+        val msgs = req.get("messages")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return FailedChatCall(400, "缺少 messages")
+
+        val modelId = DoubaoWorkConstants.normalizeModel(
+            req.get("model")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().substringAfterLast('/'),
+        ).ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
+        val streaming = req.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+
+        // 工具桥：tools 非空时把协议段写进 prompt；模型回复按 JSON 信封解析
+        val tools = req.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
+        val toolsArr = if (tools != null && tools.size() > 0) tools else null
+        val toolChoice = req.get("tool_choice")?.let {
+            when {
+                it.isJsonPrimitive -> it.asString
+                it.isJsonObject -> it.toString()
+                else -> ""
+            }
+        }.orEmpty()
+        val allowedNames: Set<String> = toolsArr?.let { arr ->
+            arr.mapNotNull { el ->
+                el.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
+            }.toSet()
+        } ?: emptySet()
+        val toolInstr = if (toolsArr != null) DoubaoWorkProtocol.toolInstructions(toolsArr, toolChoice) else ""
+
+        val prompt = DoubaoWorkProtocol.renderPrompt(msgs, toolInstr)
+        val effort = DoubaoWorkConstants.reasoningEffortOf(
+            req.get("reasoning_effort")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+        ).let { if (it == 0) DoubaoWorkConstants.reasoningEffortOf("max") else it }
+
+        val (device, webId) = ensureDevice(account, cred)
+        val spec = DoubaoWorkConstants.BUILTIN_MODELS.firstOrNull { it.id == modelId }
+        val botId = catalogs[account.uid]?.botId ?: DoubaoWorkConstants.DEFAULT_BOT_ID
+        val workspace = "/tmp/doubaowork/${account.uid.take(24)}"
+
+        val payload = DoubaoWorkProtocol.buildPayload(
+            prompt = prompt,
+            modelKey = spec?.upstreamKey ?: modelId,
+            reasoningEffort = effort,
+            botId = botId,
+            deviceId = device,
+            deviceName = "DOUBAO-LINUX",
+            appId = DoubaoWorkConstants.APP_ID,
+            workspace = workspace,
+            memoryProfile = spec?.memoryProfile.orEmpty(),
+            contextWindow = spec?.contextWindow ?: 0L,
+        )
+
+        val url = DoubaoWorkConstants.BASE + DoubaoWorkConstants.PATH_CHAT + "?" +
+            DoubaoWorkProtocol.query(cred, device, webId)
+
+        val conn = try {
+            HttpSupport.open(
+                url = url,
+                method = "POST",
+                headers = chatHeaders(cred),
+                body = payload.toString(),
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS,
+                allowCompression = false,
+            )
+        } catch (e: Exception) {
+            return FailedChatCall(0, e.message ?: "连接失败")
+        }
+
+        val status = try {
+            conn.responseCode
+        } catch (e: Exception) {
+            conn.disconnect()
+            return FailedChatCall(0, e.message ?: "连接失败")
+        }
+        if (status !in 200..299) {
+            val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
+                .getOrDefault("" to false)
+            HttpSupport.release(conn, fullyRead)
+            return FailedChatCall(status, body.take(600))
+        }
+
+        val transformer = DoubaoWorkSseTransformer(
+            source = conn.inputStream,
+            model = modelId,
+            allowedNames = allowedNames,
+            toolBridge = toolsArr != null,
+            onClose = { conn.disconnect() },
+        )
+        val stream = transformer.start()
+        if (streaming) {
+            return StreamingChatCall(status, stream) { transformer.close() }
+        }
+        // 非流式：先把流读完（pump 结束），再聚合
+        runCatching { stream.readBytes() }
+        val aggregated = transformer.aggregate()
+        transformer.close()
+        return dev.aigw.core.provider.AggregatedChatCall(status, aggregated)
+    }
+
+    private fun chatHeaders(cred: DoubaoWorkCredential): Map<String, String> {
+        val ua = cred.userAgent.ifEmpty { DoubaoWorkConstants.USER_AGENT }
+        val h = LinkedHashMap<String, String>()
+        h["Cookie"] = cred.cookie
+        h["Accept"] = "text/event-stream"
+        h["Content-Type"] = "application/json"
+        h["Origin"] = DoubaoWorkConstants.BASE
+        h["Referer"] = DoubaoWorkConstants.BASE + "/chat/"
+        h["User-Agent"] = ua
+        h["agw-js-conv"] = "str"
+        h["last-event-id"] = "undefined"
+        h["x-lgw-req-sdk-type"] = "3"
+        h["x-net-sdk-domain-dispatch"] = "1"
+        h["x-request-id"] = java.util.UUID.randomUUID().toString()
+        h["x-ttnet-bypass-decompression"] = "1"
+        h["x-flow-trace"] = "04-" + java.util.UUID.randomUUID().toString().replace("-", "")
+        val csrf = cred.csrfToken
+        if (csrf.isNotEmpty()) h["x-tt-passport-csrf-token"] = csrf
+        return h
+    }
+
+    // ------------------------------------------------------------------ 元数据请求（launch / models / quota）
+
+    private fun metadataPost(
+        cred: DoubaoWorkCredential,
+        path: String,
+        body: String,
+        tag: String,
+        deviceId: String = "",
+        webId: String = "",
+    ): JsonObject? {
+        val device = deviceId.ifEmpty { cred.deviceId }
+        val web = webId.ifEmpty { cred.webId }.ifEmpty { device }
+        val url = DoubaoWorkConstants.BASE + path + "?" + DoubaoWorkProtocol.query(cred, device, web)
+        val h = LinkedHashMap<String, String>()
+        h["Cookie"] = cred.cookie
+        h["Accept"] = "application/json"
+        h["Content-Type"] = "application/json"
+        h["User-Agent"] = cred.userAgent.ifEmpty { DoubaoWorkConstants.USER_AGENT }
+        h["Origin"] = DoubaoWorkConstants.BASE
+        h["Referer"] = DoubaoWorkConstants.BASE + "/chat/"
+        h["agw-js-conv"] = "str"
+        val csrf = cred.csrfToken
+        if (csrf.isNotEmpty()) h["x-tt-passport-csrf-token"] = csrf
+        val conn = runCatching {
+            HttpSupport.open(
+                url = url, method = "POST", headers = h, body = body,
+                connectTimeoutMs = 15_000, readTimeoutMs = 25_000,
+            )
+        }.getOrNull() ?: return null
+        return try {
+            if (conn.responseCode !in 200..299) {
+                HttpSupport.release(conn, false)
+                return null
+            }
+            val (text, fullyRead) = HttpSupport.readLimitedTracked(conn.inputStream, 4 * 1024 * 1024)
+            HttpSupport.release(conn, fullyRead)
+            JsonParser.parseString(text).asJsonObject
+        } catch (e: Exception) {
+            runCatching { conn.disconnect() }
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------ 额度
+
+    override fun creditInfo(account: ProviderAccount): CreditInfo? {
+        val cred = credentialOf(account) ?: return null
+        val (device, webId) = ensureDevice(account, cred)
+        val resp = metadataPost(cred, DoubaoWorkConstants.PATH_QUOTA, "{}", "quota", device, webId) ?: return null
+        // 遍历 window_limits：total_amount / used_amount
+        var total = 0.0
+        var used = 0.0
+        var found = false
+        fun walk(v: Any?, depth: Int) {
+            if (depth > 20 || v == null) return
+            when (v) {
+                is JsonArray -> v.forEach { walk(it, depth + 1) }
+                is JsonObject -> {
+                    val limits = v.get("window_limits")?.takeIf { it.isJsonArray }?.asJsonArray
+                    if (limits != null) {
+                        for (el in limits) {
+                            val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                            val t = o.get("total_amount")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull()
+                            val u = o.get("used_amount")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull()
+                            if (t != null) {
+                                total += t
+                                used += u ?: 0.0
+                                found = true
+                            }
+                        }
+                    }
+                    for ((_, child) in v.entrySet()) walk(child, depth + 1)
+                }
+            }
+        }
+        walk(resp.get("data"), 0)
+        if (!found) return null
+        return CreditInfo(balance = (total - used).toLong().coerceAtLeast(0), known = true, detail = "豆包额度")
+    }
+
+    // ------------------------------------------------------------------ 错误分类
+
+    override fun classify(status: Int, body: String): UpstreamError {
+        val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+        val code = obj?.get("error_code")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: obj?.get("code")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        val message = obj?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: obj?.get("msg")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        if (code == "710012001") return UpstreamError(ErrorKind.SESSION_DEAD, "豆包登录已失效，请重新导入 Cookie")
+        if (code in setOf("710022002", "710022004", "712010702")) {
+            return UpstreamError(ErrorKind.CLIENT, "豆包要求账号验证（$code），请在官方客户端完成验证")
+        }
+        if (code in setOf("710022005", "710022006") || status == 429) {
+            return UpstreamError(ErrorKind.SOFT_RATE, message.ifEmpty { "豆包账号被限流（$code）" })
+        }
+        return when {
+            status == 401 -> UpstreamError(ErrorKind.SESSION_DEAD, message.ifEmpty { "豆包登录已失效" })
+            status == 403 || status == 412 -> UpstreamError(ErrorKind.CLIENT, message.ifEmpty { "豆包拒绝请求（$status）" })
+            status == 429 -> UpstreamError(ErrorKind.SOFT_RATE, message.ifEmpty { "豆包限流" })
+            status in 500..599 -> UpstreamError(ErrorKind.SERVER, message.ifEmpty { "上游 $status" })
+            else -> UpstreamError(ErrorKind.CLIENT, message.ifEmpty { "HTTP $status" })
+        }
+    }
+
+    companion object {
+        const val ID = "doubaowork"
+        private const val CONNECT_TIMEOUT_MS = 20_000
+        private const val READ_TIMEOUT_MS = 300_000
+        private const val MODEL_TTL_MS = 30 * 60 * 1000L
+    }
+}

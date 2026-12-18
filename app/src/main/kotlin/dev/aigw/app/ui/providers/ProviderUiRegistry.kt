@@ -6,6 +6,7 @@ import dev.aigw.app.ui.providers.antigravity.AntigravityUi
 import dev.aigw.app.ui.providers.codebuddy.CodeBuddyUi
 import dev.aigw.app.ui.providers.custom.CustomUi
 import dev.aigw.app.ui.providers.loomy.LoomyUi
+import dev.aigw.app.ui.providers.doubaowork.DoubaoWorkUi
 import dev.aigw.app.ui.providers.lingxi.LingxiUi
 import dev.aigw.app.ui.providers.autoclaw.AutoClawUi
 import dev.aigw.app.ui.providers.qoder.QoderUi
@@ -28,6 +29,7 @@ object ProviderUiRegistry {
         AntigravityUi,
         RaccoonUi,
         LingxiUi,
+        DoubaoWorkUi,
         QoderUi,
         AutoClawUi("autoclaw"),
     ).associateBy { it.id }

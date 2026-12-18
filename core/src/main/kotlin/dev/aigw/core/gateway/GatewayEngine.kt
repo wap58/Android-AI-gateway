@@ -2388,6 +2388,10 @@ class GatewayEngine(
         return when {
             lower.startsWith("gemini") || lower.startsWith("antigravity") -> "antigravity"
             lower.startsWith("claude") && (lower.contains("thinking") || lower.contains("4-6") || lower.contains("sonnet") || lower.contains("opus")) -> "antigravity"
+            // 豆包工作（doubaowork）模型名：`person-*`（DeepSeek/Kimi/GLM 等运行在豆包工作的
+            // 官方模型键）与 `seed-lite-7b` 只属于它；必须排在下面 trae 的 seed- 规则之前，
+            // 否则无前缀请求会被送到 trae，trae 不认识 → 4001 param is invalid。
+            lower.startsWith("person-") || lower == "seed-lite-7b" -> "doubaowork"
             lower.startsWith("doubao") || lower.startsWith("seed-") -> "trae"
             lower.startsWith("spark") || lower.contains("星火") -> "loomy"
             // 爱思的模型名统一以 agnes- 开头（agnes-3.0-flash 等）。
