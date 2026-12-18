@@ -2190,10 +2190,11 @@ class AppViewModel(
                         }
                         // 测试通道同版本号会反复重建（CI 每次都是新包），
                         // 仅比版本号会永远显示「已是最新」。补一条：发布晚于本机安装时间也算有更新。
+                        val local = installedVersionForCompare()
                         val rebuilt = _state.value.updateChannel == UpdateChannel.Beta &&
-                            !isNewer(info.version, installedVersionName()) &&
+                            !isNewer(info.version, local) &&
                             info.publishedAt > installedUpdateTime() + 60_000L
-                        if (isNewer(info.version, installedVersionName()) || rebuilt) {
+                        if (isNewer(info.version, local) || rebuilt) {
                             _state.value = _state.value.copy(updateInfo = info)
                         } else if (manual) {
                             _state.value = _state.value.copy(notice = "已是最新版本（${installedVersionName()}）")
@@ -2298,6 +2299,21 @@ class AppViewModel(
     private fun installedVersionName(): String = runCatching {
         app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
     }.getOrDefault("")
+
+    /**
+     * 用于「有没有新版本」比较的本地版本号。
+     *
+     * ★ 2026-12-18：CI 包与正式版的 versionName 都是 `1.2.2`（命名规则不改），
+     *   仅凭字符串分不出本机是测试包还是正式包 → 这里按构建注入的 build_channel 补一个 `-ci` 标记：
+     *   - 本机是 CI 包：本地当 `1.2.2-ci`（比正式版 `1.2.2` 旧）→ 切回公开通道能检测到正式版更新；
+     *   - 本机是正式版：本地保持 `1.2.2` → CI 包 `1.2.2-ci.N` 不会判成更新。
+     */
+    private fun installedVersionForCompare(): String {
+        val name = installedVersionName()
+        if (name.isEmpty()) return name
+        if (name.contains("-ci", ignoreCase = true)) return name
+        return if (dev.aigw.app.BuildChannel.isCi(app)) "$name-ci" else name
+    }
 
     private fun currentEpochDay(): Long = java.time.LocalDate.now().toEpochDay()
 

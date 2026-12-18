@@ -60,6 +60,13 @@ android {
         //        小浣熊移动端首登 3000；Qoder 免费版标为不适用
         versionCode = 262
         versionName = "1.2.2"
+
+        // ★ 构建通道标记（2026-12-18 用户要求）：不改版本号命名规则，
+        //   由构建方注入一个资源字符串，App 自己读它来显示「CI 测试版 / 正式版」。
+        //   CI workflow 打包时传 -PtydBuildChannel=ci；正式发布与本地构建默认 formal。
+        val buildChannel = (project.findProperty("tydBuildChannel") as String?)?.trim().orEmpty()
+            .ifEmpty { "formal" }
+        resValue("string", "build_channel", buildChannel)
     }
 
     buildFeatures {

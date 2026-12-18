@@ -325,7 +325,7 @@ private fun appVersion(context: android.content.Context): String = runCatching {
     } else {
         name
     }
-    "${display.ifEmpty { "—" }}（build $code）"
+    "${display.ifEmpty { "—" }}（build $code）" + if (dev.aigw.app.BuildChannel.isCi(context)) " · CI 测试版" else ""
 }.getOrDefault("—")
 
 /** 点标题弹出的作者信息：两行居中，点任意处关闭。 */

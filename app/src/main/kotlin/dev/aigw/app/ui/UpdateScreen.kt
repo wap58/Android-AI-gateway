@@ -19,10 +19,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.aigw.app.BuildChannel
 import dev.aigw.app.ui.theme.LocalAppColors
 
 /**
@@ -81,11 +84,28 @@ fun UpdateScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit)
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = installedVersionLabel(context),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = installedVersionLabel(context),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        // ★ 一眼分清 CI 包与正式版（2026-12-18 用户要求）：
+                        //   由构建方注入的 build_channel 资源判定，不依赖版本号命名。
+                        val isCi = BuildChannel.isCi(context)
+                        Text(
+                            text = if (isCi) "CI 测试版" else "正式版",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isCi) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(MaterialTheme.shapes.small)
+                                .background(
+                                    (if (isCi) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary)
+                                        .copy(alpha = 0.14f),
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                     Text(
                         text = "天元鼎 · 本地 OpenAI 兼容网关",
                         style = MaterialTheme.typography.bodySmall,
@@ -260,6 +280,11 @@ private fun ActionRow(
         )
     }
 }
+
+/** 原始 versionName（判断 CI 版 / 正式版用：CI 版带 `-ci.N` 后缀）。 */
+private fun installedVersionName(context: android.content.Context): String = runCatching {
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+}.getOrDefault("")
 
 /** 版本展示：versionName 去掉与 versionCode 重复的末段（0.1.1.42 → 0.1.1（build 42））。 */
 @Composable

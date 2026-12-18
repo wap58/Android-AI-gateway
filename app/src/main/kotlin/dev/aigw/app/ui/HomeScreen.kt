@@ -264,7 +264,8 @@ private fun ConsoleCard(
             } else {
                 name
             }
-            if (base.isEmpty()) "" else "v$base ($code)"
+            val ci = dev.aigw.app.BuildChannel.isCi(ctx)
+            if (base.isEmpty()) "" else "v$base ($code)" + if (ci) " · CI" else ""
         }.getOrDefault("")
     }
     SectionCard(modifier = Modifier.staggeredAppear(0)) {

@@ -112,7 +112,7 @@ jobs:
           git push || echo "推送失败（可能是并发构建），不影响本次产物"
 
       - name: 打包 release
-        run: gradle :app:assembleRelease --console=plain
+        run: gradle :app:assembleRelease --console=plain -PtydBuildChannel=ci
 
       - name: 重命名产物
         run: cp app/build/outputs/apk/release/app-release.apk "tianyuanding-${{ steps.version.outputs.version }}.apk"
