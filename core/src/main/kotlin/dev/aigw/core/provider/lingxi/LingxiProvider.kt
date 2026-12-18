@@ -101,10 +101,12 @@ class LingxiProvider(
 
     override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
         if (account == null) {
+            // 没有账号不算「失败」——登录前本就不该有模型，不能报红吓人。
+            // （约定与 CodeBuddy / 小浣熊 一致：空目录 + 无 error）
             return ProviderModelCatalogView(
                 models = emptyList(),
                 fromFallback = false,
-                error = "还没有添加 WPS 灵犀账号",
+                error = "",
             )
         }
 

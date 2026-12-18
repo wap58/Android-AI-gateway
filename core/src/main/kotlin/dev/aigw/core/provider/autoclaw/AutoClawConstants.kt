@@ -66,8 +66,15 @@ internal object AutoClawConstants {
     const val APP_ID = "100003"
     const val APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
 
-    /** 客户端版本号，服务端会校验；跟随官方客户端。 */
-    const val CLIENT_VERSION = "1.18.1"
+    /**
+     * 客户端版本号，服务端会校验；跟随官方客户端。
+     *
+     * ★ 这个值同时是**模型目录的版本门控**（参考实现实测 2026-09-22）：
+     *   低于 1.18.5 时 `/autoclaw-model-config` 只下发 3~4 条（缺 zai_glm-5.3-flash
+     *   与 tdpsk 那两条）；补到 1.18.5 才给全量。客户端自动更新后这里会过时，
+     *   症状是「目录少了几条」而不是报错。
+     */
+    const val CLIENT_VERSION = "1.18.5"
 
     /** 来源标识，登录与刷新都要带。 */
     const val SOURCE_ID = "autoclaw"

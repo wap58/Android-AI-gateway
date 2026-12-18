@@ -74,17 +74,152 @@ internal class AutoClawProvider(
      * 真正可用的 route id 是下面这些，其中 `zai_glm-5.3-flash` 和
      * `zai_glm-5.3-flashx-legal` 只在客户端配置里出现。
      */
+    /**
+     * 澳龙客户端「选择模型」面板里的 5 个模型（2026-12 截图核实）：
+     *
+     *   GLM-5.4 / GLM-5.3 / GLM-5.3-Flash / GLM-5.3-FlashX / GLM-5.3-FlashX-Legal
+     *
+     * 顺序与客户端一致（5.4 在前）。描述文案取自客户端面板的副标题。
+     */
     private val catalog = listOf(
-        // 只留真实模型。官方 App 列的 5 个里：
-        //   auto / auto-fast → **场景位**（自动选模型），不是可指定的模型本体
-        //   glm-5.3-flashx-legal → 法律垂直模型，不适合通用对话
-        // 实测可用且通用的只有下面两个（2026-11-10 探活 200）。
-        ProviderModel(id = "glm-5.3", name = "GLM-5.3", contextWindow = 1_048_576),
-        ProviderModel(id = "glm-5.3-flash", name = "GLM-5.3-Flash", contextWindow = 1_048_576),
+        ProviderModel(id = "glm-5.4", name = "GLM-5.4", contextWindow = 1_048_576,
+            extra = mapOf("desc" to "首个Loop架构旗舰，开启泛Coding")),
+        ProviderModel(id = "glm-5.3", name = "GLM-5.3", contextWindow = 1_048_576,
+            extra = mapOf("desc" to "全新旗舰，Coding 与安全能力升级")),
+        ProviderModel(id = "glm-5.3-flash", name = "GLM-5.3-Flash", contextWindow = 1_048_576,
+            extra = mapOf("desc" to "适合截图理解、看图分析、视觉问答")),
+        ProviderModel(id = "glm-5.3-flashx", name = "GLM-5.3-FlashX", contextWindow = 1_048_576,
+            extra = mapOf("desc" to "适合截图理解、看图分析、视觉问答")),
+        ProviderModel(id = "glm-5.3-flashx-legal", name = "GLM-5.3-FlashX-Legal", contextWindow = 1_048_576,
+            extra = mapOf("desc" to "面向法律专业工作优化：法律检索")),
     )
 
-    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView =
-        ProviderModelCatalogView(models = catalog, fromFallback = false, error = "")
+    /**
+     * 官方客户端的模型目录接口（远程，优先）：
+     *
+     *   GET {configBase}/autoclaw-model-config   →  {"models":[...]}
+     *
+     * 参考实现 `Agent2Providers/crates/providers/.../autoclaw/catalog.rs` 的结论：
+     *   - 路径在「上一级」：对话走 `.../autoclaw-proxy/proxy/autoclaw/chat/completions`，
+     *     目录在 `.../autoclaw-proxy/proxy/autoclaw-model-config`（`/proxy/` 那一级）
+     *   - 无 `{code,data}` 信封，顶层直接 `{models:[...]}`
+     *   - 必须带签名头（X-Auth-Appid/TimeStamp/Sign = md5(appId&ts&appKey)）
+     *   - **必须带 X-Version**（版本门控：低于 1.18.5 时上游只下发 3~4 条，缺 flash 系列）
+     */
+    private val remoteCatalog = java.util.concurrent.ConcurrentHashMap<String, RemoteCatalog>()
+
+    private data class RemoteCatalog(val models: List<ProviderModel>, val at: Long)
+
+    /** 拉取远程模型目录；失败返回 null（调用方回落静态表）。 */
+    private fun fetchRemoteCatalog(credential: AutoClawCredential): List<ProviderModel>? {
+        val token = AutoClawConstants.stripBearer(credential.accessToken)
+        if (token.isEmpty()) return null
+        // 配置基址 = CN_ACCELERATION 砍掉尾部 /autoclaw，补 /：
+        //   .../autoclaw-proxy/proxy/ + autoclaw-model-config
+        val base = if (credential.realm == AutoClawConstants.REALM_INTL) {
+            AutoClawConstants.INFERENCE_BASE
+        } else {
+            AutoClawConstants.CN_ACCELERATION
+        }.removeSuffix("/autoclaw")
+        val url = "$base/autoclaw-model-config"
+        val (status, text) = try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                AutoClawConstants.userApiHeaders().forEach { (k, v) -> setRequestProperty(k, v) }
+                setRequestProperty("authorization", "Bearer $token")
+            }
+            val st = conn.responseCode
+            val body = runCatching {
+                (if (st in 200..299) conn.inputStream else conn.errorStream)
+                    ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
+            }.getOrDefault("")
+            runCatching { conn.disconnect() }
+            st to body
+        } catch (e: Exception) {
+            hooks.onLog("AutoClaw 模型目录请求异常：${e.message}")
+            return null
+        }
+        if (status !in 200..299) {
+            hooks.onLog("AutoClaw 模型目录 HTTP $status")
+            return null
+        }
+        val arr = runCatching {
+            JsonParser.parseString(text).asJsonObject.getAsJsonArray("models")
+        }.getOrNull() ?: return null
+        val out = ArrayList<ProviderModel>()
+        for (el in arr) {
+            val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
+            // 条目可能是裸字符串（上游允许 models:["zai_auto"]）
+            val rawId = el.takeIf { it.isJsonPrimitive }?.asString
+                ?: o.str("id")
+            val id = rawId.trim()
+            if (id.isEmpty()) continue
+            val route = id  // 目录里 id 本身就是完整 route id（zai_glm-5.3-flash 等）
+            val stripped = route.removePrefix("zaicoding_").removePrefix("zai_")
+            // ★ 过滤场景项（"让服务端自己挑模型"）：auto / auto-fast 之类。
+            //   参考实现实测：远程目录会多出 zai_auto / zai_auto-fast，
+            //   它们不是可指定的模型本体，选上只会静默回落到默认路由。
+            //   规则：剥前缀后以 auto 开头，或名字里有「自动」。
+            val lowId = stripped.lowercase()
+            val lowName = o.str("name").lowercase()
+            if (lowId.startsWith("auto") || lowName.contains("自动")) continue
+            out.add(
+                ProviderModel(
+                    id = stripped,
+                    name = o.str("name").ifEmpty { stripped },
+                    contextWindow = o.get("contextWindow")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
+                    extra = buildMap {
+                        put("routeId", route)
+                        o.str("creditConsumptionLevel").takeIf { it.isNotEmpty() }?.let { put("desc", it) }
+                    },
+                )
+            )
+        }
+        return out.ifEmpty { null }
+    }
+
+    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
+        if (account == null) {
+            // 没有账号不算「失败」——登录前本就不该有模型，不能报红吓人。
+            // （约定与 CodeBuddy / 小浣熊 一致：空目录 + 无 error）
+            return ProviderModelCatalogView(models = emptyList(), fromFallback = false, error = "")
+        }
+        val credential = AutoClawCredential.parse(account.secret)
+            ?: return ProviderModelCatalogView(models = catalog, fromFallback = true, error = "")
+
+        val key = credential.userId.ifEmpty { account.uid }
+        val cached = remoteCatalog[key]
+        if (cached != null && nowMs() - cached.at < REMOTE_CATALOG_TTL_MS) {
+            return ProviderModelCatalogView(cached.models, fromFallback = false, error = "")
+        }
+        val remote = fetchRemoteCatalog(credential)
+        if (remote != null) {
+            remoteCatalog[key] = RemoteCatalog(remote, nowMs())
+            hooks.onLog("AutoClaw 远程模型目录 ${remote.size} 个：${remote.joinToString { it.id }}")
+            return ProviderModelCatalogView(remote, fromFallback = false, error = "")
+        }
+        // 拉不到就用上次成功的；再不然用静态表
+        if (cached != null) return ProviderModelCatalogView(cached.models, fromFallback = true, error = "")
+        return ProviderModelCatalogView(models = catalog, fromFallback = true, error = "")
+    }
+
+    private fun nowMs(): Long = System.currentTimeMillis()
+
+    /** 「刷新模型目录」按钮会先调这个：清掉远程缓存，强制重拉。 */
+    override fun invalidateModelCache() {
+        remoteCatalog.clear()
+    }
+
+    /** 从缓存的远程目录里按 id/name 找真实 routeId（找不到返回 null → 调用方走前缀猜测）。 */
+    private fun remoteRouteIdOf(credential: AutoClawCredential, modelKey: String): String? {
+        val key = credential.userId.ifEmpty { credential.accessToken }
+        val list = remoteCatalog[key]?.models ?: return null
+        val want = modelKey.trim().lowercase()
+        return list.firstOrNull { it.id.lowercase() == want || it.name.lowercase() == want }
+            ?.let { it.extra["routeId"] }
+    }
 
     override fun resolveModel(requested: String): String {
         val key = requested.substringAfterLast('/').trim()
@@ -108,7 +243,8 @@ internal class AutoClawProvider(
         val stream = body.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
 
         val modelKey = resolveModel(body.str("model"))
-        val routeId = AutoClawConstants.routeId(modelKey)
+        // 远程目录里记录的真实 routeId 优先（zai_glm-5.3-flashx 这种靠猜前缀得不到）
+        val routeId = remoteRouteIdOf(credential, modelKey) ?: AutoClawConstants.routeId(modelKey)
 
         // body 里的 model 给裸名；推理不认 route id 前缀，只认裸名 + x-openclaw-model
         val outbound = body.deepCopy().apply {
@@ -956,6 +1092,9 @@ internal class AutoClawProvider(
         }
 
     private companion object {
+        /** 远程模型目录缓存时长：5 分钟（与桌面端轮询周期一致）。 */
+        private const val REMOTE_CATALOG_TTL_MS = 5 * 60 * 1000L
+
         /** 限流文案兜底（上游 400 + 4011 时用）。 */
         private val RATE_LIMIT_MARKERS = listOf(
             "exceeded the rate limit", "rate limit", "too many requests",
