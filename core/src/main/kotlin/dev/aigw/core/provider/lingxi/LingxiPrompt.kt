@@ -8,20 +8,39 @@ import com.google.gson.JsonParser
  * OpenAI 请求体 → 灵犀 `completions` 请求体。
  *
  * 上游只吃一个扁平的 `question` 字段，**没有 messages 数组**，
- * 所以多轮上下文只能自己拼成一段带角色的文本。这一点和 Qoder 完全不同
- * （Qoder 保留结构化 messages，灵犀纯文本）。
+ * 所以多轮上下文只能自己拼成一段带角色的文本。
+ *
+ * ## ★ 2026-12-18 修复「复读机」
+ * 旧实现把拼好的全文直接 `take(60000)` 字符从**尾部**截断：
+ * 真实请求（DeepSeek Harness）system 提示词就有 7.6 万字符，拼完 7.8 万字符，
+ * 截断把**最后的当前提问**整个切掉了 → 模型只看到半截历史，只能接着复读前文。
+ *
+ * 现在按**字节预算**从后往前裁剪：
+ *   1. 当前用户提问（最后一条 user）永远保留在最末；
+ *   2. system 段落优先保留（过长时掐头保留头尾）；
+ *   3. 历史从最新往回加，装不下就丢最旧的（并标注省略了几条）；
+ *   4. 最后只做「从头部删」的兜底，绝不再从尾部切掉当前提问。
  */
 internal object LingxiPrompt {
 
     private const val MAX_HISTORY_ITEMS = 200
 
+    /** 单条历史消息上限（字节）：超了掐头去尾，避免一条巨贴把整轮挤爆。 */
+    private const val MAX_MESSAGE_BYTES = 48 * 1024
+
+    /** 总预算（字节）。上游 token 上限约 150K，中文 ~1 字 ≈ 1.5 token，按字节保守取 300KB。 */
+    private const val MAX_PROMPT_BYTES = 300 * 1024
+
+    /** system 段最多占用的字节（留出一半给历史与当前提问）。 */
+    private const val MAX_SYSTEM_BYTES = 120 * 1024
+
+    /** 「历史已压缩」标记预留字节（见 build 的历史段）。 */
+    private const val COMPRESSED_NOTE_RESERVE = 160
+
     /**
-     * 把 OpenAI 的 messages 拼成一段对话文本。
+     * 把 OpenAI 的 messages 拼成一段对话文本（**已按预算裁剪**）。
      *
-     * 规则与参考实现一致：
-     * - 只有一条消息：直接取它
-     * - 多条：历史逐条 `User: ...` / `Assistant: ...` / `[System: ...]`，
-     *   最后一条 user 作为当前提问单独放在末尾
+     * 返回的文本保证以当前提问结尾；超预算时丢弃的是最旧的历史。
      */
     fun build(messages: JsonArray?): String {
         if (messages == null || messages.isEmpty) return "你好"
@@ -37,32 +56,100 @@ internal object LingxiPrompt {
 
         if (items.isEmpty()) return "你好"
 
-        // 单轮：直接用
-        if (items.size == 1) return items[0].second
+        // 单轮：直接用；超预算时只从头部裁（保留尾部，提问/报错通常在末尾）
+        if (items.size == 1) return trimKeepingTail(items[0].second)
 
-        // 多轮：最后一条 user 是当前提问，其余全部作为历史
         val lastUserIndex = items.indexOfLast { it.first == "user" }
-        if (lastUserIndex < 0) return items.joinToString("\n\n") { label(it.first, it.second) }
+        if (lastUserIndex < 0) {
+            // 没有 user 消息（少见）：整段拼接，过预算时只裁头部保住末尾
+            val all = items.joinToString("\n\n") { label(it.first, it.second) }
+            return trimKeepingTail(all)
+        }
 
         val current = items[lastUserIndex].second
-        val history = items.take(lastUserIndex)
-        if (history.isEmpty()) return current
-
-        val sb = StringBuilder()
-        history.forEach { (role, text) ->
-            sb.append(label(role, text)).append("\n\n")
+        val historyAll = items.take(lastUserIndex)
+        // ★ 最后一条 user 之后还有消息（assistant 尾巴 / 工具结果）：旧实现直接丢弃，
+        //   模型看不到自己刚说的那句 → 接着重复。这里把尾巴作为「继续」接在末尾。
+        val trailing = items.drop(lastUserIndex + 1)
+        val tailSection = if (trailing.isEmpty()) "" else buildString {
+            append("\n\n")
+            append(trailing.joinToString("\n\n") { label(it.first, it.second) })
+            append("\n\n（请基于以上内容继续回答。）")
         }
-        sb.append("User: ").append(current)
-        return sb.toString()
+
+        // system/developer 抽出来放最前（[System: ...]），不进历史顺序里
+        val systemTexts = historyAll
+            .filter { it.first == "system" || it.first == "developer" }
+            .map { it.second.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        val history = historyAll.filter { it.first != "system" && it.first != "developer" }
+
+        val currentSection = "User: $current$tailSection"
+        val currentBytes = byteLen(currentSection)
+
+        // 预算是硬上限：当前提问自己就超了 → 掐当前提问的头（保留尾部，问题一般在中后段）
+        val fixedCurrent = if (currentBytes > MAX_PROMPT_BYTES) {
+            headTailBytes(currentSection, MAX_PROMPT_BYTES)
+        } else {
+            currentSection
+        }
+        val fixedCurrentBytes = byteLen(fixedCurrent)
+
+        var remaining = MAX_PROMPT_BYTES - fixedCurrentBytes
+
+        // 1) system 段（优先保留，最多 MAX_SYSTEM_BYTES）
+        var systemSection = ""
+        if (systemTexts.isNotEmpty()) {
+            var body = systemTexts.joinToString("\n\n")
+            val budget = minOf(MAX_SYSTEM_BYTES, remaining)
+            if (budget > 0) {
+                if (byteLen(body) > budget) body = headTailBytes(body, budget - 8) + "\n…"
+                systemSection = "SYSTEM:\n$body"
+                remaining = (remaining - byteLen(systemSection) - 2).coerceAtLeast(0)
+            }
+        }
+
+        // 2) 历史：从最新往回加，装不下就丢最旧的
+        //    ★ 先给「历史已压缩」标记预留 ~160 字节：否则标记本身会把总长顶出预算。
+        val kept = ArrayList<String>()
+        var dropped = 0
+        var used = 0
+        remaining = (remaining - COMPRESSED_NOTE_RESERVE).coerceAtLeast(0)
+        for (i in history.indices.reversed()) {
+            val (role, text) = history[i]
+            var line = label(role, text)
+            if (byteLen(line) > MAX_MESSAGE_BYTES) line = headTailBytes(line, MAX_MESSAGE_BYTES)
+            val need = byteLen(line) + 2
+            if (used + need > remaining) {
+                dropped = i + 1
+                break
+            }
+            kept.add(line)
+            used += need
+        }
+        kept.reverse()
+
+        val sections = ArrayList<String>()
+        if (systemSection.isNotEmpty()) sections.add(systemSection)
+        if (dropped > 0 || (history.isNotEmpty() && kept.isEmpty())) {
+            sections.add("[历史已压缩：更早的 $dropped 条消息已省略（上游单次请求长度上限）]")
+        }
+        if (kept.isNotEmpty()) sections.add(kept.joinToString("\n\n"))
+        sections.add(fixedCurrent)
+
+        return sections.joinToString("\n\n")
     }
 
     private fun label(role: String, text: String): String = when (role) {
-        "system" -> "[System: $text]"
+        "system", "developer" -> "[System: $text]"
         "assistant" -> "Assistant: $text"
+        "tool", "function" -> "Tool: $text"
         else -> "User: $text"
     }
 
-    /** content 可能是字符串，也可能是 `[{type:text,text:...}]` 数组。 */
+    /** content 可以是字符串，也可以是 `[{type:text,text:...}]` 数组。 */
     private fun contentOf(m: JsonObject): String {
         val c = m.get("content") ?: return ""
         if (c.isJsonPrimitive) {
@@ -79,20 +166,37 @@ internal object LingxiPrompt {
         return ""
     }
 
-    /** 构造上游请求体。 */
-    fun payload(question: String, model: String): String {
-        val trimmed = if (question.length > LingxiConstants.MAX_PROMPT_CHARS) {
-            question.take(LingxiConstants.MAX_PROMPT_CHARS)
-        } else {
-            question
-        }
+    /**
+     * 构造上游请求体。
+     *
+     * 带上 `expect_model`（指定到具体模型；不带时上游可能走默认模型）、
+     * `thinking: "auto"`、`with_mcp/with_expert: false`（对照 magpie 的 makePayload）。
+     */
+    fun payload(question: String, model: String, reasoningEffort: String = ""): String {
         val body = JsonObject().apply {
-            addProperty("question", trimmed)
+            addProperty("question", question)
             addProperty("model", model)
-            add("user_input", JsonObject().apply { addProperty("text", trimmed) })
+            addProperty("expect_model", model)
+            addProperty("thinking", "auto")
+            addProperty("with_mcp", false)
+            addProperty("with_expert", false)
+            val effort = when (reasoningEffort.trim().lowercase()) {
+                "low", "minimal" -> "0"
+                "medium", "high" -> "1"
+                "max" -> "2"
+                "0", "1", "2" -> reasoningEffort.trim()
+                else -> ""
+            }
+            if (effort.isNotEmpty()) addProperty("reasoning_effort", effort)
+            add("user_input", JsonObject().apply { addProperty("text", question) })
         }
         return body.toString()
     }
+
+    /** 从 OpenAI 请求体里取 reasoning_effort（缺省空串）。 */
+    fun effortOf(openAiBody: String): String = runCatching {
+        JsonParser.parseString(openAiBody).asJsonObject.get("reasoning_effort")?.asString.orEmpty()
+    }.getOrDefault("")
 
     /** 从 OpenAI 请求体里取模型名并剥掉网关前缀（`wps-lingxi/`、`lingxi-`）。 */
     fun modelOf(openAiBody: String): String {
@@ -118,6 +222,47 @@ internal object LingxiPrompt {
         val s = o.get("stream")
         s != null && !s.isJsonNull && s.asBoolean
     }.getOrDefault(false)
+
+    // ------------------------------------------------------------------ 字节工具
+
+    private fun byteLen(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+
+    /**
+     * 把字符串压到 maxBytes 内：保留头尾（头占 30%，尾占 70%）。
+     *
+     * 为什么要留尾：提问/报错通常落在末尾，只留头会把真正的问题丢掉。
+     */
+    private fun headTailBytes(s: String, maxBytes: Int): String {
+        if (maxBytes <= 16) return ""
+        if (byteLen(s) <= maxBytes) return s
+        val ELLIPSIS_BYTES = 3 // '…' 在 UTF-8 里是 E2 80 A6（3 字节），预算是字节数必须扣掉
+        val headBudget = (maxBytes * 30) / 100
+        val tailBudget = maxBytes - headBudget - ELLIPSIS_BYTES
+        val head = takeHeadBytes(s, headBudget)
+        val tail = takeTailBytes(s, tailBudget)
+        return head + "…" + tail
+    }
+
+    private fun takeHeadBytes(s: String, budget: Int): String {
+        val b = s.toByteArray(Charsets.UTF_8)
+        if (b.size <= budget) return s
+        // 不在多字节字符中间切断
+        var n = budget
+        while (n > 0 && (b[n].toInt() and 0xC0) == 0x80) n--
+        return String(b, 0, n, Charsets.UTF_8)
+    }
+
+    private fun takeTailBytes(s: String, budget: Int): String {
+        val b = s.toByteArray(Charsets.UTF_8)
+        if (b.size <= budget) return s
+        var start = b.size - budget
+        while (start < b.size && (b[start].toInt() and 0xC0) == 0x80) start++
+        return String(b, start, b.size - start, Charsets.UTF_8)
+    }
+
+    /** 兜底：整段过预算时只从头部删（保住末尾的当前提问）。 */
+    private fun trimKeepingTail(s: String): String =
+        if (byteLen(s) <= MAX_PROMPT_BYTES) s else takeTailBytes(s, MAX_PROMPT_BYTES)
 }
 
 /** Gson 取字符串的小工具（缺键或 null 都返回空串）。 */

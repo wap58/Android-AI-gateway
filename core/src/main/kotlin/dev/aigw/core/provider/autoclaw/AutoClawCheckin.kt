@@ -71,7 +71,7 @@ internal class AutoClawCheckin(
         if (code != null && code != 0L) {
             return when (code) {
                 AutoClawConstants.CODE_CHECKIN_NOT_ELIGIBLE -> Result(true, "already", "连续签到不可领（$code）")
-                AutoClawConstants.CODE_CHECKIN_PROCESSING -> Result(true, "already", "连续签到奖励发放中，稍后再查")
+                AutoClawConstants.CODE_CHECKIN_PROCESSING -> Result(false, "failed", "连续签到奖励发放中，稍后再查")
                 AutoClawConstants.CODE_CHECKIN_IDENTITY_UNAVAILABLE -> Result(false, "failed", "连续签到身份暂不可用（$code）")
                 AutoClawConstants.CODE_CHECKIN_ALREADY_CLAIMED -> Result(true, "already", "今日连续签到已领")
                 else -> Result(false, "failed", "连续签到卡片读取失败（$code）")
@@ -80,7 +80,8 @@ internal class AutoClawCheckin(
         val data = root.obj("data") ?: return Result(false, "failed", "连续签到卡片缺少 data")
         val bizDate = data.str("biz_date")
         if (bizDate.isNotEmpty() && bizDate < today) {
-            return Result(true, "already", "连续签到尚未跨日（服务端日期 $bizDate）")
+            // 服务端还没跨日（北京 0 点前/延迟）：不能报「今日已领」把当天锁死 → 判可重试
+            return Result(false, "failed", "连续签到尚未跨日（服务端日期 $bizDate），稍后再试")
         }
         if (data.get("card_visible")?.takeIf { it.isJsonPrimitive }?.asBoolean != true) {
             return Result(true, "already", "当前账号未开放连续签到卡片")
@@ -91,7 +92,7 @@ internal class AutoClawCheckin(
             val credit = longOf(data, "claimed_amount")
             return Result(true, "already", if (credit > 0) "今日连续签到已领（+$credit）" else "今日连续签到已领", credit, streak0)
         }
-        if (status == "processing") return Result(true, "already", "连续签到奖励发放中，稍后再查")
+        if (status == "processing") return Result(false, "failed", "连续签到奖励发放中，稍后再查")
 
         // 未领 → 领取
         val body = JsonObject().apply { addProperty("client_request_id", UUID.randomUUID().toString()) }.toString()
@@ -103,7 +104,7 @@ internal class AutoClawCheckin(
             return when (ccode) {
                 AutoClawConstants.CODE_CHECKIN_ALREADY_CLAIMED -> Result(true, "already", "今日连续签到已领", 0, streak0)
                 AutoClawConstants.CODE_CHECKIN_NOT_ELIGIBLE -> Result(true, "already", "连续签到不可领")
-                AutoClawConstants.CODE_CHECKIN_PROCESSING -> Result(true, "already", "连续签到奖励发放中，稍后再查")
+                AutoClawConstants.CODE_CHECKIN_PROCESSING -> Result(false, "failed", "连续签到奖励发放中，稍后再查")
                 AutoClawConstants.CODE_CHECKIN_IDENTITY_UNAVAILABLE -> Result(false, "failed", "连续签到身份暂不可用")
                 else -> Result(false, "failed", "连续签到领取失败（$ccode）")
             }
@@ -116,9 +117,12 @@ internal class AutoClawCheckin(
         val allReplayed = items != null && items.size() > 0 && items.all {
             it.takeIf { e -> e.isJsonObject }?.asJsonObject?.get("replayed")?.takeIf { r -> r.isJsonPrimitive }?.asBoolean == true
         }
+        // ★ partial_success 不能当成功：官方/参照实现都判失败并「稍后重试」，
+        //   否则当天被标成已领（done），剩下没发的那部分就再也不补领了。
         if (result == "partial_success") {
-            return Result(true, if (credit > 0) "claimed" else "already",
-                if (credit > 0) "连续签到部分到账 +$credit" else "连续签到部分到账", credit, streak)
+            return Result(false, "failed",
+                if (credit > 0) "连续签到部分到账 +$credit，其余稍后重试" else "连续签到部分到账，其余稍后重试",
+                credit, streak)
         }
         if (result != "success") {
             return Result(false, "failed", "连续签到领取未成功（${result.ifEmpty { "无结果" }}）")
@@ -126,9 +130,42 @@ internal class AutoClawCheckin(
         if (allReplayed) {
             return Result(true, "already", "今日连续签到已领", credit, streak)
         }
+        // ★ 领取后回读卡片确认（参照实现 verify_after_claim）：接口说 success 但卡片仍 unclaimed
+        //   → 不冒报成功，让人能再试。最多再读一次（给服务端 800ms 落账）。
+        var verify = readCardStatus(credential)
+        if (verify.first == "unclaimed") {
+            Thread.sleep(800)
+            verify = readCardStatus(credential)
+        }
+        if (verify.first == "unclaimed") {
+            return Result(false, "failed", "连续签到提交后复核卡片仍为未领取，请稍后重试")
+        }
+        val serverCredit = if (verify.first == "claimed" && verify.second > 0) verify.second else credit
         return Result(true, "claimed",
-            "连续签到" + (if (credit > 0) " +$credit" else "") + (if (streak > 0) " · 连签 $streak 天" else ""),
-            credit, streak)
+            "连续签到" + (if (serverCredit > 0) " +$serverCredit" else "") + (if (streak > 0) " · 连签 $streak 天" else ""),
+            if (serverCredit > 0) serverCredit else credit, streak)
+    }
+
+    /**
+     * 回读卡片状态：`(status, claimedAmount)`，status ∈ claimed / processing / unclaimed / unknown。
+     * 只读，不存状态（多账号并发安全）。
+     */
+    private fun readCardStatus(credential: AutoClawCredential): Pair<String, Long> {
+        val (s, text) = cardRequest(credential, "GET", AutoClawConstants.PATH_CHECKIN_CARD, null)
+        if (s !in 200..299) return "unknown" to 0L
+        val root = parseObj(text) ?: return "unknown" to 0L
+        val code = codeOf(root)
+        if (code != null && code != 0L) return "unknown" to 0L
+        val data = root.obj("data") ?: return "unknown" to 0L
+        if (data.get("card_visible")?.takeIf { it.isJsonPrimitive }?.asBoolean != true) return "unknown" to 0L
+        val st = data.str("claim_status").lowercase()
+        val amount = longOf(data, "claimed_amount")
+        val status = when (st) {
+            "claimed" -> "claimed"
+            "processing" -> "processing"
+            else -> "unclaimed"
+        }
+        return status to amount
     }
 
     // ------------------------------------------------------------------ 登录活跃 / Weekly Perks
@@ -167,7 +204,11 @@ internal class AutoClawCheckin(
             val e = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             if (!isRewardEntry(e)) continue
             val meta = e.obj("metadata") ?: continue
-            if (meta.str("grant_date") != today) continue
+            val grantDate = meta.str("grant_date")
+            // grant_date 缺省时退回 occurred_at 的日期前半段（不同版本字段名不一）
+            val day = if (grantDate.isNotEmpty()) grantDate else e.str("occurred_at").take(10)
+            if (day != today) continue
+            if (e.str("mutation_type").lowercase() in setOf("debit", "expire")) continue
             val amt = longOf(e, "amount")
             if (amt > 0) sum += amt
         }

@@ -258,7 +258,7 @@ class GatewayHttpServer(
             val txt = (if (st in 200..299) c.inputStream else c.errorStream)
                 ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
             out.addProperty("status", st)
-            out.addProperty("body", txt.take(4000))
+            out.addProperty("body", txt.take(200_000))
         }.onFailure { out.addProperty("error", it.message ?: it.javaClass.simpleName) }
         return json(200, out.toString())
     }

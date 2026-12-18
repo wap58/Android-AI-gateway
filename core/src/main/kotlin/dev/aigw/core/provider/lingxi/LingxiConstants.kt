@@ -29,6 +29,17 @@ internal object LingxiConstants {
     /** 每日签到领取。 */
     fun claimUrl(date: String) = "$BASE/api/public/v1/tasks/daily_check_in/claim?date=$date"
 
+    // ------------------------------------------------------------------ 桌面端 cowork 平面（计智点）
+    /** 桌面客户端版本（schvinkk 实测：1.3.36）。 */
+    const val DESKTOP_APP_VERSION = "1.3.36"
+    const val DESKTOP_CLIENT_TYPE = "lingxi_claw"
+    const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36 Lingxi Claw/1.3.36"
+    const val DESKTOP_SESSIONS_PATH = "/api/aioffice/v1/cowork/sessions"
+    const val DESKTOP_RUNS_PATH = "/api/public/v1/credits/runs"
+    const val DESKTOP_CHAT_PATH = "/api/public/v1/agent-runtime/chat/completions"
+
     const val REFERER = "$BASE/"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -42,9 +53,6 @@ internal object LingxiConstants {
 
     /** 请求没带模型时用它。 */
     const val DEFAULT_MODEL = "deepseek-v4.1-flash"
-
-    /** 单轮拼接历史的最大字符数，超出截断防止把上下文撑爆。 */
-    const val MAX_PROMPT_CHARS = 60_000
 }
 
 /**

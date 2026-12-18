@@ -234,142 +234,45 @@ class LingxiProvider(
 
     // ------------------------------------------------------------------ 对话
 
+    /**
+     * 对话：**桌面端 cowork 平面（会扣智点）**。
+     *
+     * 2026-12-18 起主节点改走这条（网页 aigc 0 智点平面拆到 [LingxiWebProvider]）。
+     * 流程：cowork/sessions 建会话 → credits/runs 领 run → agent-runtime/chat/completions 流式。
+     * 任一环失败按错误语义返回；此路每次对话都会消耗智点。
+     */
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
         val streaming = LingxiPrompt.isStreaming(openAiBody)
         val model = LingxiPrompt.modelOf(openAiBody)
 
-        val question = runCatching {
+        val messagesJson = runCatching {
+            JsonParser.parseString(openAiBody).asJsonObject.getAsJsonArray("messages").toString()
+        }.getOrDefault("[]")
+        val questionText = runCatching {
             val msgs = JsonParser.parseString(openAiBody).asJsonObject.getAsJsonArray("messages")
             LingxiPrompt.build(msgs)
         }.getOrDefault("你好")
 
-        val payload = LingxiPrompt.payload(question, model)
-
-        // 首次尝试：新建会话 + 发问
-        var result = trySend(cred, sessionId = null, payload = payload, streaming = streaming, model = model)
-
-        // 会话失效（404/400）：重建一次
-        if (result is Retry) {
-            result = trySend(cred, sessionId = null, payload = payload, streaming = streaming, model = model, forceNew = true)
+        val desktop = LingxiDesktop { }
+        val (session, serr) = desktop.createSession(cred)
+        if (session == null) {
+            return FailedChatCall(502, "灵犀桌面端建会话失败：${serr.orEmpty().take(160)}")
         }
-
-        return when (result) {
-            is Ok -> result.call
-            is Retry -> result.failure
-            is Fatal -> result.failure
+        val (runId, rerr) = desktop.createRun(cred, session, model, questionText)
+        if (runId == null) {
+            return FailedChatCall(502, "灵犀桌面端领 run 失败：${rerr.orEmpty().take(160)}")
         }
-    }
-
-    private sealed interface Attempt
-    private class Ok(val call: ChatCall) : Attempt
-    private class Retry(val failure: ChatCall) : Attempt
-    private class Fatal(val failure: ChatCall) : Attempt
-
-    private fun trySend(
-        cred: LingxiCredential,
-        sessionId: String?,
-        payload: String,
-        streaming: Boolean,
-        model: String,
-        forceNew: Boolean = false,
-    ): Attempt {
-        val session = if (sessionId.isNullOrEmpty() || forceNew) {
-            createSession(cred, model) ?: return Fatal(FailedChatCall(502, "创建会话失败"))
-        } else {
-            sessionId
+        val (status, stream, err) = desktop.openStream(cred, session, runId, model, messagesJson)
+        if (status !in 200..299 || stream == null) {
+            return FailedChatCall(if (status == 0) 0 else status, err.take(300))
         }
-
-        val conn = try {
-            HttpSupport.open(
-                url = LingxiConstants.completionsUrl(session),
-                method = "POST",
-                headers = completionsHeaders(cred.chatCookie),
-                body = payload,
-                connectTimeoutMs = CONNECT_TIMEOUT_MS,
-                readTimeoutMs = READ_TIMEOUT_MS,
-                allowCompression = false,
-            )
-        } catch (e: Exception) {
-            return Fatal(FailedChatCall(0, e.message ?: "连接失败"))
+        if (!streaming) {
+            val text = desktop.aggregate(stream, model)
+            stream.close()
+            return dev.aigw.core.provider.AggregatedChatCall(status, text)
         }
-
-        val status = try {
-            conn.responseCode
-        } catch (e: Exception) {
-            conn.disconnect()
-            return Fatal(FailedChatCall(0, e.message ?: "连接失败"))
-        }
-
-        // 会话可能已过期：交给上层重建一次
-        if (status == 404 || status == 400) {
-            runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
-            HttpSupport.release(conn, false)
-            return Retry(FailedChatCall(status, "会话失效"))
-        }
-
-        if (status !in 200..299) {
-            val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
-                .getOrDefault("" to false)
-            HttpSupport.release(conn, fullyRead)
-            return Fatal(FailedChatCall(status, body))
-        }
-
-        val input = conn.inputStream
-        // ★ onClose 必须走 transformer.close()：它同时关掉写端，
-        //   否则无人读取时泵线程会永久阻塞（泄漏一个线程 + 一个连接）。
-        val transformer = LingxiSseTransformer(input, model) { conn.disconnect() }
-        val transformed = transformer.start()
-
-        return if (streaming) {
-            Ok(StreamingChatCall(status, transformed) { transformer.close() })
-        } else {
-            Ok(LingxiAggregatedCall(status, transformed) { conn.disconnect() })
-        }
-    }
-
-    /**
-     * 建会话。
-     *
-     * [sessionMode] 是**模型绑定的唯一入口**：上游会忽略请求体里的 `model` 字段
-     * （响应里恒为 `model-s`），真正决定用哪个模型的是会话的 `session_mode`。
-     * 不传就落到默认场景模式那两个（不扣智点），这也是之前「选了自定义模型却不扣点、
-     * 回答质量不对」的原因。
-     */
-    private fun createSession(cred: LingxiCredential, sessionMode: String = ""): String? {
-        val body = if (sessionMode.isEmpty()) {
-            "{}"
-        } else {
-            com.google.gson.JsonObject().apply {
-                addProperty("session_mode", sessionMode)
-            }.toString()
-        }
-        val conn = runCatching {
-            HttpSupport.open(
-                url = LingxiConstants.SESSIONS_URL,
-                method = "POST",
-                headers = completionJsonHeaders(cred.chatCookie),
-                body = body,
-                connectTimeoutMs = CONNECT_TIMEOUT_MS,
-                readTimeoutMs = READ_TIMEOUT_MS,
-            )
-        }.getOrNull() ?: return null
-
-        return try {
-            if (conn.responseCode !in 200..299) {
-                HttpSupport.release(conn, false)
-                return null
-            }
-            val (text, fullyRead) = HttpSupport.readLimitedTracked(conn.inputStream, 512 * 1024)
-            HttpSupport.release(conn, fullyRead)
-            JsonParser.parseString(text).asJsonObject
-                .getAsJsonObject("data")
-                ?.get("session_id")?.asString
-                ?.takeIf { it.isNotEmpty() }
-        } catch (e: Exception) {
-            runCatching { conn.disconnect() }
-            null
-        }
+        return StreamingChatCall(status, stream) { runCatching { stream.close() } }
     }
 
     // ------------------------------------------------------------------ 额度
@@ -703,14 +606,6 @@ class LingxiProvider(
 
     private fun completionJsonHeaders(cookie: String): Map<String, String> =
         baseHeaders(cookie) + mapOf("Content-Type" to "application/json")
-
-    private fun completionsHeaders(cookie: String): Map<String, String> =
-        completionJsonHeaders(cookie) + mapOf(
-            "X-Cc-Version" to LingxiConstants.X_CC_VERSION,
-            "X-Client-Type" to LingxiConstants.X_CLIENT_TYPE,
-            "X-Cc-Entrance" to LingxiConstants.X_CC_ENTRANCE,
-            "Accept" to "text/event-stream",
-        )
 
     companion object {
         const val ID = "lingxi"
