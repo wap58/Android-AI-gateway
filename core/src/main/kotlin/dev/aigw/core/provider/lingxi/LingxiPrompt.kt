@@ -50,7 +50,17 @@ internal object LingxiPrompt {
             .mapNotNull { el ->
                 val m = runCatching { el.asJsonObject }.getOrNull() ?: return@mapNotNull null
                 val role = m.str("role").ifEmpty { "user" }
-                val text = contentOf(m)
+                // ★ 工具调用要写进文本：assistant.tool_calls（信封）+ tool 结果。
+                //   不写的话模型下一轮看不到「自己刚调过什么、结果如何」→ 反复重调或复读。
+                val raw = contentOf(m)
+                val text = when (role) {
+                    "assistant" -> renderAssistant(raw, m)
+                    "tool", "function" -> {
+                        val name = m.str("name").ifEmpty { m.str("tool_call_id") }.ifEmpty { "tool" }
+                        "Tool ($name): $raw"
+                    }
+                    else -> raw
+                }
                 if (text.isEmpty()) null else role to text
             }
 
@@ -142,10 +152,42 @@ internal object LingxiPrompt {
         return sections.joinToString("\n\n")
     }
 
+    /**
+     * assistant 消息的文本渲染：正文 + `tool_calls` 转成信封块（与网页版提示词桥同一语法）。
+     *
+     * tool_calls 里的 arguments 可能是字符串也可能是对象，统一成 JSON 文本。
+     */
+    private fun renderAssistant(text: String, m: JsonObject): String {
+        val calls = m.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray ?: return text
+        if (calls.size() == 0) return text
+        val arr = JsonArray()
+        for (el in calls) {
+            val co = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val fn = co.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val name = fn.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            if (name.isEmpty()) continue
+            val args = fn.get("arguments")
+            val obj = JsonObject()
+            obj.addProperty("name", name)
+            if (args != null) {
+                if (args.isJsonPrimitive) {
+                    val p = runCatching { JsonParser.parseString(args.asString).asJsonObject }.getOrNull()
+                    if (p != null) obj.add("parameters", p) else obj.addProperty("parameters", args.asString)
+                } else {
+                    obj.add("parameters", args)
+                }
+            }
+            arr.add(obj)
+        }
+        if (arr.size() == 0) return text
+        val block = LingxiToolBridge.TOOL_CALL_BEGIN + arr.toString() + LingxiToolBridge.TOOL_CALL_END
+        return if (text.isEmpty()) block else text + "\n" + block
+    }
+
     private fun label(role: String, text: String): String = when (role) {
         "system", "developer" -> "[System: $text]"
         "assistant" -> "Assistant: $text"
-        "tool", "function" -> "Tool: $text"
+        "tool", "function" -> text
         else -> "User: $text"
     }
 

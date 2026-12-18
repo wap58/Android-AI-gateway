@@ -72,7 +72,7 @@ class LingxiPromptTest {
         )
         assertTrue(out.endsWith("（请基于以上内容继续回答。）"), "末尾应带继续指令")
         assertTrue(out.contains("Assistant: 好的，我先查一下。"), "尾巴里的 assistant 应保留")
-        assertTrue(out.contains("Tool: 查询结果：404"), "尾巴里的工具结果应保留")
+        assertTrue(out.contains("查询结果：404") && out.contains("Tool ("), "尾巴里的工具结果应保留")
     }
 
     @Test

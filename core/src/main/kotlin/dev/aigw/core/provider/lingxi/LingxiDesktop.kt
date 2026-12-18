@@ -153,11 +153,31 @@ internal class LingxiDesktop(
         runId: String,
         model: String,
         messagesJson: String,
+        toolsJson: String? = null,
+        toolChoiceJson: String? = null,
     ): Triple<Int, InputStream?, String> {
         val body = JsonObject().apply {
             addProperty("model", model)
-            add("messages", JsonParser.parseString(messagesJson))
+            add("messages", LingxiToolBridge.normalizeMessages(JsonParser.parseString(messagesJson).asJsonArray))
             addProperty("stream", true)
+            // ★ 必须把客户端（Minis 等）的 tools 一起发上去：桌面端 agent-runtime 原生支持
+            //   工具调用。不发的话模型只能把 DSML 工具语法当**正文**吐出来（用户看到的「乱码」）。
+            val tools = toolsJson?.takeIf { it.isNotBlank() }
+                ?.let { runCatching { JsonParser.parseString(it).asJsonArray }.getOrNull() }
+            if (tools != null && tools.size() > 0) {
+                val kept = LingxiToolBridge.filterTools(tools)
+                if (kept.size() > 0) {
+                    add("tools", kept)
+                    // tool_choice 上游只认字符串 auto/none/required；对象形态会 400
+                    toolChoiceJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                        val choice = runCatching { JsonParser.parseString(raw) }.getOrNull()
+                        if (choice != null && choice.isJsonPrimitive) {
+                            val v = choice.asString.trim().lowercase()
+                            if (v in setOf("auto", "none", "required")) addProperty("tool_choice", v)
+                        }
+                    }
+                }
+            }
         }.toString()
         val conn = try {
             HttpSupport.open(
@@ -227,9 +247,11 @@ internal class LingxiDesktop(
                                     val text = ch.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                                     val reason = ch.get("reasoning_content")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                                     val finish = ch.get("finish_reason")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                                    val calls = LingxiToolBridge.extractToolCallDeltas(ch.get("tool_calls"))
                                     val delta = JsonObject().apply {
                                         if (text.isNotEmpty()) addProperty("content", text)
                                         if (reason.isNotEmpty()) addProperty("reasoning_content", reason)
+                                        if (calls.size() > 0) add("tool_calls", calls)
                                     }
                                     val chunk = JsonObject().apply {
                                         addProperty("id", "chatcmpl-lingxi")

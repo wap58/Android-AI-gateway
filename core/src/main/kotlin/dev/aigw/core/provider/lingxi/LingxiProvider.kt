@@ -291,6 +291,10 @@ class LingxiProvider(
             LingxiPrompt.build(msgs)
         }.getOrDefault("你好")
 
+        val reqObj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
+        val toolsJson = reqObj?.get("tools")?.takeIf { it.isJsonArray }?.toString()
+        val toolChoiceJson = reqObj?.get("tool_choice")?.takeIf { !it.isJsonNull }?.toString()
+
         val desktop = LingxiDesktop { }
         val (session, serr) = desktop.createSession(cred)
         if (session == null) {
@@ -300,7 +304,10 @@ class LingxiProvider(
         if (runId == null) {
             return FailedChatCall(502, "灵犀桌面端领 run 失败：${rerr.orEmpty().take(160)}")
         }
-        val (status, stream, err) = desktop.openStream(cred, session, runId, model, messagesJson)
+        val (status, stream, err) = desktop.openStream(
+            cred, session, runId, model, messagesJson,
+            toolsJson = toolsJson, toolChoiceJson = toolChoiceJson,
+        )
         if (status !in 200..299 || stream == null) {
             return FailedChatCall(if (status == 0) 0 else status, err.take(300))
         }
@@ -327,10 +334,27 @@ class LingxiProvider(
             LingxiPrompt.build(msgs)
         }.getOrDefault("你好")
 
-        val payload = LingxiPrompt.payload(question, model, LingxiPrompt.effortOf(openAiBody))
+        // ★ 网页 aigc 平面没有 tools 字段：把工具清单写成「工具协议」段拼进 question，
+        //   模型按信封 <|FunctionCallBegin|>…<|FunctionCallEnd|> 回工具调用（对照 magpie）。
+        val reqObj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
+        val toolsArr = reqObj?.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
+        val tools = if (toolsArr != null && toolsArr.size() > 0) LingxiToolBridge.filterTools(toolsArr) else null
+        val allowedNames: Set<String> = tools?.let { arr ->
+            arr.mapNotNull { el ->
+                el.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+            }.toSet()
+        } ?: emptySet()
+        val questionWithTools = if (tools != null) LingxiToolBridge.appendToolProtocol(question, tools) else question
+
+        val payload = LingxiPrompt.payload(questionWithTools, model, LingxiPrompt.effortOf(openAiBody))
 
         // 每次对话各建一个会话（网页 aigc 平面：同会话并发会返回 event:error）
-        val result = trySend(cred, payload = payload, streaming = streaming, model = model)
+        val result = trySend(
+            cred, payload = payload, streaming = streaming, model = model,
+            allowedTools = allowedNames, toolBridge = tools != null,
+        )
         return when (result) {
             is Ok -> result.call
             is Fatal -> result.failure
@@ -346,6 +370,8 @@ class LingxiProvider(
         payload: String,
         streaming: Boolean,
         model: String,
+        allowedTools: Set<String> = emptySet(),
+        toolBridge: Boolean = false,
     ): Attempt {
         val session = createSession(cred, model) ?: return Fatal(FailedChatCall(502, "创建会话失败"))
 
@@ -378,7 +404,13 @@ class LingxiProvider(
         }
 
         val input = conn.inputStream
-        val transformer = LingxiSseTransformer(input, model) { conn.disconnect() }
+        val transformer = LingxiSseTransformer(
+            source = input,
+            model = model,
+            onClose = { conn.disconnect() },
+            allowedTools = allowedTools,
+            toolBridge = toolBridge,
+        )
         val transformed = transformer.start()
         return if (streaming) {
             Ok(StreamingChatCall(status, transformed) { transformer.close() })

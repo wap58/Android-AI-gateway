@@ -29,6 +29,10 @@ internal class LingxiAggregatedCall(
     private fun aggregate(): String {
         val content = StringBuilder()
         val reasoning = StringBuilder()
+        // ★ 工具调用（网页版提示词桥 / 任何带 tool_calls 的流）必须一起聚合：
+        //   之前只收 content/reasoning，非流式客户端拿不到工具调用（整轮白跑）。
+        val toolCalls = LinkedHashMap<Int, JsonObject>()
+        var finishReason = "stop"
 
         try {
             BufferedReader(InputStreamReader(streamSource, Charsets.UTF_8)).use { reader ->
@@ -48,6 +52,33 @@ internal class LingxiAggregatedCall(
                                     ?.let { content.append(it) }
                                 delta.get("reasoning_content")?.takeIf { !it.isJsonNull }?.asString
                                     ?.let { reasoning.append(it) }
+                                delta.getAsJsonArray("tool_calls")?.forEach { el ->
+                                    val tc = el.takeIf { it.isJsonObject }?.asJsonObject ?: return@forEach
+                                    val idx = tc.get("index")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+                                    val target = toolCalls.getOrPut(idx) {
+                                        JsonObject().apply {
+                                            addProperty("index", idx)
+                                            addProperty("type", "function")
+                                        }
+                                    }
+                                    tc.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
+                                        ?.let { target.addProperty("id", it) }
+                                    val fn = tc.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                                    if (fn != null) {
+                                        val tf = target.getAsJsonObject("function")
+                                            ?: JsonObject().also { target.add("function", it) }
+                                        fn.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
+                                            ?.let { tf.addProperty("name", it) }
+                                        fn.get("arguments")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
+                                            ?.let { a ->
+                                                val prev = tf.get("arguments")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                                                tf.addProperty("arguments", prev + a)
+                                            }
+                                    }
+                                }
+                                choices.firstOrNull()?.asJsonObject
+                                    ?.get("finish_reason")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
+                                    ?.let { finishReason = it }
                             }
                         }
                     }
@@ -67,6 +98,12 @@ internal class LingxiAggregatedCall(
             if (reasoning.isNotEmpty()) {
                 addProperty("reasoning_content", reasoning.toString())
             }
+            if (toolCalls.isNotEmpty()) {
+                add("tool_calls", com.google.gson.JsonArray().apply {
+                    toolCalls.entries.sortedBy { it.key }.forEach { add(it.value) }
+                })
+                finishReason = "tool_calls"
+            }
         }
 
         val root = JsonObject().apply {
@@ -81,7 +118,7 @@ internal class LingxiAggregatedCall(
                         JsonObject().apply {
                             addProperty("index", 0)
                             add("message", message)
-                            addProperty("finish_reason", "stop")
+                            addProperty("finish_reason", finishReason)
                         },
                     )
                 },
