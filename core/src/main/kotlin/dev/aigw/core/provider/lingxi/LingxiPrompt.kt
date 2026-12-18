@@ -254,31 +254,39 @@ internal object LingxiPrompt {
     fun imageRejectReason(openAiBody: String): String? {
         val root = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return null
         val msgs = root.get("messages")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        var sawImage = false
-        for (el in msgs) {
-            val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-            val content = m.get("content")
-            if (content != null && content.isJsonArray) {
-                for (part in content.asJsonArray) {
-                    val p = part.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                    val type = p.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().lowercase()
-                    if (type in IMAGE_PART_TYPES) {
-                        sawImage = true
-                        break
-                    }
-                    val text = p.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
-                    if (hasImageMarker(text)) {
-                        sawImage = true
-                        break
-                    }
-                }
-            } else if (content != null && content.isJsonPrimitive) {
-                if (hasImageMarker(content.asString)) sawImage = true
-            }
-            if (sawImage) break
+        // ★ 只查**本轮**（最后一条 user 消息）：历史消息里的图片占位被永久保留，
+        //   若扫全量（原实现），只要这一段对话曾发过一次图，之后每一轮都会被 400 拒 →
+        //   「给它说任何东西都是 400」（2026-12-18 用户实测）。
+        val lastUser = findLastUser(msgs) ?: return null
+        if (containsImage(lastUser)) {
+            return "WPS 灵犀不支持图像输入/输出（文生图、图生文、图生图都没有），请去掉图片后重试"
         }
-        if (!sawImage) return null
-        return "WPS 灵犀不支持图像输入/输出（文生图、图生文、图生图都没有），请去掉图片后重试"
+        return null
+    }
+
+    /** 从后往前找最后一条带 role=user 的消息（工具轮里 user 后面可能还有 tool）。 */
+    private fun findLastUser(msgs: JsonArray): JsonObject? {
+        for (i in msgs.size() - 1 downTo 0) {
+            val m = runCatching { msgs.get(i).asJsonObject }.getOrNull() ?: continue
+            val role = m.str("role")
+            if (role == "user") return m
+        }
+        return null
+    }
+
+    private fun containsImage(m: JsonObject): Boolean {
+        val content = m.get("content") ?: return false
+        if (content.isJsonArray) {
+            for (part in content.asJsonArray) {
+                val p = part.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val type = p.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().lowercase()
+                if (type in IMAGE_PART_TYPES) return true
+                if (hasImageMarker(p.str("text"))) return true
+            }
+            return false
+        }
+        if (content.isJsonPrimitive) return hasImageMarker(content.asString)
+        return false
     }
 
     private val IMAGE_PART_TYPES = setOf("image_url", "image", "input_image", "input_file", "file")

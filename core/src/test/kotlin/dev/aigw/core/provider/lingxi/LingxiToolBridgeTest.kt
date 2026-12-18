@@ -133,4 +133,24 @@ class LingxiToolBridgeTest {
         val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":"你好"}]}"""
         assertEquals(null, LingxiPrompt.imageRejectReason(body))
     }
+
+    @Test
+    fun `历史消息里有图片占位时，后续纯文字轮不再被拒`() {
+        // 2026-12-18 用户实测「给它说任何东西都是 400」的回归：
+        // 图片占位文本永久留在历史里，不能因为历史含图就拒掉之后的每一轮。
+        val body = """{"model":"lingxi-web/free","messages":[
+            {"role":"user","content":[{"type":"text","text":"看图"},{"type":"text","text":"[attached image: /x.webp]"}]},
+            {"role":"assistant","content":"看不到图"},
+            {"role":"user","content":"那你再说句话"}]}"""
+        assertEquals(null, LingxiPrompt.imageRejectReason(body), "历史含图不影响本轮纯文字")
+    }
+
+    @Test
+    fun `本轮带图仍然拒绝（即使是结构化 image_url）`() {
+        val body = """{"model":"lingxi-web/free","messages":[
+            {"role":"user","content":"你好"},
+            {"role":"assistant","content":"你好"},
+            {"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
+        assertTrue(LingxiPrompt.imageRejectReason(body) != null, "本轮带图必须拒")
+    }
 }
