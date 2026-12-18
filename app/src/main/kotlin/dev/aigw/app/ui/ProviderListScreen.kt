@@ -28,6 +28,14 @@ import androidx.compose.ui.unit.dp
 import dev.aigw.app.ui.providers.ProviderUiRegistry
 
 /**
+ * 已经没有免费额度、要沉到账号列表最下面的供应商。
+ *
+ * 用户在 2026-12-18 指定：Qoder、AutoClaw 这两家都没有免费分了。
+ * 只影响账号页的显示顺序（[ProviderListScreen]），不动其它页面的分组顺序。
+ */
+private val SUNK_PROVIDER_IDS = setOf("qoder", "autoclaw")
+
+/**
  * 供应商列表：每个供应商一张卡片（图标、说明、账号统计、启用开关），点进详情。
  *
  * 页面本身不认识任何具体供应商——图标与说明都由各自的 [ProviderUi] 组件提供。
@@ -39,6 +47,13 @@ fun ProviderListScreen(
     onAddCustom: () -> Unit,
     onOpenModels: () -> Unit,
 ) {
+    // ★ 下沉：已经没有免费额度的供应商排到列表最下面（2026-12-18 用户要求）。
+    //   Qoder / AutoClaw 两家现在都要付费，留着占最显眼的第二、三张卡没意义。
+    //   只在这里做显示层排序，不动 state.providers 本身（别处按它分组的顺序不变）。
+    val orderedProviders = remember(state.providers) {
+        val (sunk, normal) = state.providers.partition { it.id in SUNK_PROVIDER_IDS }
+        normal + sunk
+    }
     PageScaffold(
         title = "账号",
         subtitle = "共 ${state.providers.size} 个供应商 · ${state.accounts.size} 个账号",
@@ -71,7 +86,7 @@ fun ProviderListScreen(
         val iconBrush = remember(primaryContainer, secondaryContainer) {
             Brush.linearGradient(listOf(primaryContainer, secondaryContainer))
         }
-        for ((index, provider) in state.providers.withIndex()) {
+        for ((index, provider) in orderedProviders.withIndex()) {
             val ui = remember(provider.id) { ProviderUiRegistry.of(provider.id) }
             SectionCard(modifier = Modifier.staggeredAppear(index).clickable { onOpen(provider.id) }) {
                 Row(

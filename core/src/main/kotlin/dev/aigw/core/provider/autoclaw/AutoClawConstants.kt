@@ -170,37 +170,68 @@ internal object AutoClawConstants {
     }
 
     /**
-     * 推理请求头。
+     * LLM 域（对话）客户端版本号。
      *
-     * 逐项对照官方客户端配置（澳龙 `openclaw.json` 的 `models.providers.zai.models[].headers`）：
+     * 与 userapi 域的 [CLIENT_VERSION] 分开：userapi 的版本是模型目录的版本门控
+     * （1.18.5 才下发全量模型），而对话域跟的是桌面客户端本体版本。
+     * 四个在维护的反代（VVVVVVVILK/AutoClawProxyAPI v1.4.0、MUHUIX/AgentHub、
+     * ShinRyu04/Autoclaw、hirotomasato/autoclawpi）的对话域取值：
+     * 2.8.3 / 2.2.0 / 2.0.3 / 1.17.9 —— 2.x 是现在的桌面客户端线。
+     */
+    const val LLM_CLIENT_VERSION = "2.2.0"
+
+    /** LLM 域对话基址（与沙箱网关无关，走 [CN_ACCELERATION] 同一前缀）。 */
+    const val PATH_CHAT = "/v1/chat/completions"
+
+    /**
+     * 推理请求头（LLM 域）。
+     *
+     * ## 四个正在维护的反代在此处的实测结论（2026-12 汇总）
      * ```
-     * X-Authorization: <token>
-     * X-Request-Model: <route id>
-     * X-Tm: linux
-     * X-Version: 1.18.1
-     * X-Product: autoclaw
-     * X-Channel: official
-     * X-Lang: zh-CN
-     * X-Client-Type: web
+     * X-Authorization / Authorization  两个都发（ShinRyu04：「单独 X-Authorization 回 406、
+     *                                  单独 Authorization 回 401，两个同值才是桌面端发的」）
+     * X-Request-Model                  = 完整 route id（zai_glm-5.3-flash / zaicoding_glm-5.3）
+     * X-Request-Id / X-Trace-Id        = 同一个随机 UUID
+     * X-Session-Id                     每会话 UUID（按账号隔离）
+     * X-Agent-Id                       main
+     * x_trace_id                       autoclaw-desktop（字面量，小写 x + 下划线）
+     * X-Client-Type                    pc
+     * X-Channel                        official
+     * X-Version                        LLM_CLIENT_VERSION（2.x）
+     * X-Tm                             win —— ★ LLM 域**绝不能发 linux**：
+     *                                  AgentHub 实测「上游只拒恰好等于 linux 的值」
+     * X-Harness-Type                   ★ LLM 域禁发（上游回 406 / 403 pay-view 810001）
+     * X-Auth-* 签名头                  ★ LLM 域不发（那是 userapi 域的）
      * ```
-     * 官方**没有** `X-Harness-Type` / `X-Request-Id` / 任何 `X-Auth-*` 签名头——
-     * 多带会被上游判成别的 API 调用，实测表现为 406 Not Acceptable。
+     *
+     * 之前这里发的是 `X-Client-Type: web` + `X-Channel` + `X-Tm: linux`，且**没有
+     * Authorization**——沙箱网关那套契约；直连 LLM 域时会被判成非桌面客户端。
      */
     fun inferenceHeaders(
         accessToken: String,
         routeModelId: String,
+        sessionId: String = "",
     ): MutableMap<String, String> {
-        val bearer = if (accessToken.startsWith("Bearer ")) accessToken else "Bearer $accessToken"
+        val raw = stripBearer(accessToken)
+        val bearer = if (raw.isEmpty()) "" else "Bearer $raw"
+        val traceId = UUID.randomUUID().toString()
         return mutableMapOf(
             "Content-Type" to "application/json",
+            "Accept" to "application/json, text/event-stream",
             "X-Authorization" to bearer,
+            "Authorization" to bearer,
             "X-Request-Model" to routeModelId,
-            "X-Tm" to "linux",
-            "X-Version" to CLIENT_VERSION,
+            "X-Request-Id" to traceId,
+            "X-Trace-Id" to traceId,
+            "X-Session-Id" to sessionId.ifEmpty { UUID.randomUUID().toString() },
+            "X-Agent-Id" to "main",
+            "x_trace_id" to "autoclaw-desktop",
+            "X-Tm" to "win",
+            "X-Version" to LLM_CLIENT_VERSION,
             "X-Product" to "autoclaw",
             "X-Channel" to "official",
             "X-Lang" to "zh-CN",
-            "X-Client-Type" to "web",
+            "X-Client-Type" to "pc",
         )
     }
 
@@ -229,5 +260,22 @@ internal object AutoClawConstants {
     fun bodyModel(routeId: String): String {
         val i = routeId.indexOf('_')
         return if (i >= 0) routeId.substring(i + 1) else routeId
+    }
+
+    /**
+     * 按账号令牌隔离的会话 ID（`X-Session-Id`）。
+     *
+     * VVVVVVVILK/AutoClawProxyAPI v1.4.0：「对话请求头 X-Session-Id 按账号令牌隔离生成
+     * （SHA-256 键控独立 UUID v4），避免多账号共用会话指纹」。
+     * 同一 token 始终返回同一个 UUID；进程内缓存，重启后会换一个新的（无害）。
+     */
+    private val sessionIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun sessionIdFor(credential: AutoClawCredential): String {
+        val raw = stripBearer(credential.accessToken)
+        if (raw.isEmpty()) return UUID.randomUUID().toString()
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        val key = digest.joinToString("") { "%02x".format(it) }
+        return sessionIds.getOrPut(key) { UUID.randomUUID().toString() }
     }
 }

@@ -6,21 +6,26 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * AutoClaw 沙箱网关。
+ * AutoClaw 沙箱网关 + 直连 LLM 域。
  *
- * ## 为什么不能直接打 `/autoclaw-proxy/proxy/autoclaw/v1/chat/completions`
- * 那个路径是**客户端**用的，第三方拿 access_token 打会 406。真正的推理入口是
- * **沙箱网关**：
+ * ## 对话走哪条路（2026-12-18 结论，已改）
+ * 对话**不再走云端沙箱**，改直连桌面端 LLM 域：
  * ```
- * 1. GET  /agentdr/v2/assistant/sandbox/list   → sandbox_list[]（含 sandbox_endpoint）
- * 2. POST /agentdr/v2/assistant/sandbox/apply  {sandbox_name:"default"}  （列表为空时）
- * 3. POST {relay_base}/v1/sandboxes/{id}/wake  唤醒沙箱
- * 4. POST {relay_base}/proxy/{id}/v1/chat/completions   ← 真正对话
+ * POST {inferenceBase}/autoclaw-proxy/proxy/autoclaw/v1/chat/completions
+ *    头：X-Authorization + Authorization（同值）、X-Request-Model（route id）、
+ *        X-Session-Id、X-Request-Id/X-Trace-Id、X-Tm: win、X-Version: 2.x、
+ *        X-Client-Type: pc、x_trace_id: autoclaw-desktop（**不发** X-Harness-Type）
  * ```
- * 其中 `relay_base` 由 `sandbox_endpoint` 归一化而来（wss→https、去掉 query、
- * 路径截断到 `/autoclaw-cloud`）。
+ * 理由：四个在维护的反代（VVVVVVVILK/AutoClawProxyAPI v1.4.0、MUHUIX/AgentHub、
+ * ShinRyu04/Autoclaw、hirotomasato/autoclawpi）**全都不走沙箱**。
+ * 沙箱路径（`{relay}/proxy/{id}/v1/chat/completions`）只对「服务端确实有沙箱实例」
+ * 的账号有效；账号清空重登后 `sandbox/apply` 回 650001「沙箱创建失败」，
+ * list 里只剩僵尸项 → 永远 404 `{"ok":false,"error":"Not found"}`。
+ * 这也是为什么「对话能回但积分一直不扣」——根本没打到对话域。
  *
- * 协议来自开源项目 `ZFXing-lite/autoclaw2api`（Go），已交叉验证。
+ * ## 沙箱只剩这些用途
+ * 登录后预建沙箱（[AutoClawSmsLogin] 里 best-effort）与 list/apply/wake 保留不删，
+ * 但 [dev.aigw.core.provider.autoclaw.AutoClawProvider.openChat] 已经不用它们了。
  */
 internal class AutoClawSandbox(
     private val hooks: (String) -> Unit = {},
@@ -268,6 +273,100 @@ internal class AutoClawSandbox(
         val merged = java.io.SequenceInputStream(java.io.ByteArrayInputStream(probe.toByteArray()), head)
         return Triple(status, merged, "")
     }
+
+    // ------------------------------------------------------------------ 直连 LLM 域（对话）
+
+    /**
+     * 直连对话：`POST {inferenceBase}/v1/chat/completions`。
+     *
+     * ★ 这是修复「澳龙一直 503 / 404 {ok:false,error:Not found}」的关键。
+     *   之前对话打的是**云端沙箱网关**（`{relay}/proxy/{sandboxId}/v1/chat/completions`）：
+     *   沙箱在服务端已回收/申请失败（650001 沙箱创建失败）时，这条路永远 404。
+     *   而四个正在维护的反代**全都不走沙箱**，走的是桌面端 LLM 域（上面这个地址）。
+     *
+     * 2026-12-18 实测：`POST .../autoclaw-proxy/proxy/autoclaw/v1/chat/completions`
+     * 无 token 回 `HTTP 401 {"code":401001,"message":"Invalid token"}`（说明路由存在、只认鉴权），
+     * 而沙箱路径同参数回 200 + `{"code":11002}` 或 404 Not found。
+     *
+     * 非流式：上游一律按流式收，本地聚合成一条 `chat.completion` JSON
+     * （上游对 stream:false 有「不投递用户消息」缺陷，VILK 的 nonstream.go 同款处理）。
+     */
+    fun directChat(
+        credential: AutoClawCredential,
+        bodyJson: String,
+        routeModelId: String,
+        stream: Boolean,
+        sessionId: String,
+    ): Triple<Int, java.io.InputStream?, String> {
+        val base = AutoClawConstants.inferenceBaseFor(credential.realm).trimEnd('/')
+        val url = base + AutoClawConstants.PATH_CHAT
+        val headers = AutoClawConstants.inferenceHeaders(credential.accessToken, routeModelId, sessionId)
+
+        val conn = try {
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 600_000
+                doOutput = true
+                for ((k, v) in headers) setRequestProperty(k, v)
+                val bytes = bodyJson.toByteArray(Charsets.UTF_8)
+                setFixedLengthStreamingMode(bytes.size)
+                outputStream.use { it.write(bytes) }
+            }
+        } catch (e: Exception) {
+            return Triple(0, null, "连接失败：${e.message}")
+        }
+
+        val status = try {
+            conn.responseCode
+        } catch (e: Exception) {
+            runCatching { conn.disconnect() }
+            return Triple(0, null, "读取响应失败：${e.message}")
+        }
+
+        if (status !in 200..299) {
+            val err = runCatching { conn.errorStream?.readBytes()?.toString(Charsets.UTF_8) }.getOrNull().orEmpty()
+            runCatching { conn.disconnect() }
+            hooks("AutoClaw 直连对话 HTTP $status url=$url：${err.take(300)}")
+            return Triple(status, null, err)
+        }
+
+        val input = runCatching { conn.inputStream }.getOrNull()
+            ?: return Triple(status, null, "上游未返回内容")
+
+        // 上游在 token 失效等情况下会回 HTTP 200 + {"code":410000,...} 错误信封：
+        // 不识别的话会被当流数据转发，客户端只看到「上游流式响应没有任何数据」。
+        val probe = java.io.ByteArrayOutputStream()
+        val head = input.buffered()
+        runCatching {
+            var read = 0
+            while (read < 256) {
+                val b = head.read()
+                if (b < 0) break
+                probe.write(b)
+                read++
+                if (b == '}'.code) break
+            }
+        }
+        val headText = probe.toString(Charsets.UTF_8.name())
+        if (headText.trimStart().startsWith("{\"code\"") || headText.contains("\"code\":410000")) {
+            val code = Regex(""""code"\s*:\s*(\d+)""").find(headText)?.groupValues?.get(1).orEmpty()
+            if (code.isNotEmpty() && code != "0") {
+                runCatching { conn.disconnect() }
+                hooks("AutoClaw 直连对话 HTTP $status 但返回错误 JSON：${headText.take(200)}")
+                return Triple(if (code == "410000") 401 else 500, null, headText)
+            }
+        }
+        val merged = java.io.SequenceInputStream(java.io.ByteArrayInputStream(probe.toByteArray()), head)
+        return Triple(status, merged, "")
+    }
+
+    /**
+     * 把直连拿到的 SSE 流聚合成一条非流式 `chat.completion`。
+     * 上游被强制 `stream:true` 后，非流式客户端拿到的必须是完整 JSON。
+     */
+    fun aggregateSse(input: java.io.InputStream, fallbackModel: String): String =
+        dev.aigw.core.provider.OpenAiSseAggregator.aggregate(input, fallbackModel)
 
     // ------------------------------------------------------------------ 积分
 

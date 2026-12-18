@@ -245,60 +245,22 @@ internal class AutoClawProvider(
         val modelKey = resolveModel(body.str("model"))
         // 远程目录里记录的真实 routeId 优先（zai_glm-5.3-flashx 这种靠猜前缀得不到）
         val routeId = remoteRouteIdOf(credential, modelKey) ?: AutoClawConstants.routeId(modelKey)
+        val bodyModel = AutoClawConstants.bodyModel(routeId)
 
-        // body 里的 model 给裸名；推理不认 route id 前缀，只认裸名 + x-openclaw-model
-        val outbound = body.deepCopy().apply {
-            // ★ 沙箱网关的路由规则（来自 autoclaw2api 的 prepareModelBody）：
-            // body.model 固定写 "openclaw"（agent 目标名），真正的后端模型走
-            // x-openclaw-model 头。直接传裸模型名会让网关串号（请求 glm 却返回 DeepSeek）。
-            addProperty("model", "openclaw")
-            // 官方声明 requiresReasoningContentOnAssistantMessages：
-            // assistant 消息缺 reasoning_content 会 400，补空串
-            body.get("messages")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { el ->
-                val m = runCatching { el.asJsonObject }.getOrNull() ?: return@forEach
-                if (m.str("role") == "assistant" && m.get("reasoning_content") == null) {
-                    m.addProperty("reasoning_content", "")
-                }
-            }
-        }.toString()
+        // ★ 出站体规整（三道闸门里的两道）：
+        //   1) system 必须以 OpenClaw 身份句开头（否则 406 空响应）
+        //   2) max_tokens 小于 10000 的整数抬到 10000（否则 406）
+        //   3) model 给裸名，route id 走 X-Request-Model 头
+        //   4) 强制 stream:true（上游对 stream:false 不投递用户消息）
+        val outbound = AutoClawPrompt.prepare(body, bodyModel, forceStream = true)
 
-        // 1) 准备沙箱（缓存 → list → apply），没有沙箱无法对话
-        // ★ 先保鲜凭证：access token 过期时上游会回 410000 / 401，
-        //   流式下更糟——错误 JSON 会被当成流数据转发，客户端只看到「上游流式响应没有任何数据」。
+        hooks.onLog("AutoClaw 对话 model=$modelKey route=$routeId stream=$stream bodyLen=${outbound.length}")
+
+        // 直连桌面端 LLM 域（不再走云端沙箱网关）。
+        // 沙箱只在服务端确实有实例时可用；账号清空重登后沙箱申请失败（650001）→ 沙箱路径必 404。
         var usedCred = credential
-        var box: AutoClawSandbox.Box = sandbox.ensure(usedCred)
-            ?: run {
-                hooks.onLog("AutoClaw 拿不到沙箱，无法对话")
-                return FailedChatCall(503, "拿不到 AutoClaw 沙箱，请稍后重试")
-            }
-        // 2) 唤醒（不唤醒会超时/503）
-        //    ★ wake 404 = 这个沙箱在服务端已经不存在（被回收/销毁）。ensure() 只看
-        //      endTimestamp，本地还以为它活着 → 这时必须重建，否则后面 chat 必然 404。
-        if (!sandbox.wake(usedCred, box)) {
-            hooks.onLog("AutoClaw 唤醒失败（沙箱可能已回收），重建沙箱")
-            val rebuilt = sandbox.forceApply(usedCred, excludeId = box.id) ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
-            if (rebuilt != null) {
-                box = rebuilt
-                sandbox.wake(usedCred, box)
-                hooks.onAccountUpdated(
-                    account.copy(
-                        secret = usedCred.copy(
-                            sandboxId = rebuilt.id,
-                            sandboxEndpoint = rebuilt.endpoint,
-                            sandboxEnd = rebuilt.endTimestamp,
-                        ).toSecret(),
-                    ),
-                )
-            }
-        }
-
-        hooks.onLog("AutoClaw 对话 model=$modelKey route=$routeId stream=$stream sandbox=${box.id} bodyLen=${outbound.length}")
-
-        // 3) 打沙箱网关
-        var (status, input, err) = sandbox.chat(
-            usedCred, box, outbound, stream,
-            backendModel = AutoClawConstants.bodyModel(routeId),
-        )
+        val sessionId = AutoClawConstants.sessionIdFor(usedCred)
+        var (status, input, err) = sandbox.directChat(usedCred, outbound, routeId, stream, sessionId)
 
         // ★ token 过期：刷新一次再重试。410000 / 401 / access token expired 都是同一个问题。
         if (isTokenExpired(status, err)) {
@@ -309,51 +271,12 @@ internal class AutoClawProvider(
                 if (newCred != null) {
                     hooks.onAccountUpdated(refreshed)
                     usedCred = newCred
-                    val newBox = sandbox.ensure(usedCred)
-                    if (newBox != null) {
-                        box = newBox
-                        sandbox.wake(usedCred, box)
-                        val retry = sandbox.chat(
-                            usedCred, box, outbound, stream,
-                            backendModel = AutoClawConstants.bodyModel(routeId),
-                        )
-                        status = retry.first
-                        input = retry.second
-                        err = retry.third
-                    }
+                    val newSession = AutoClawConstants.sessionIdFor(usedCred)
+                    val retry = sandbox.directChat(usedCred, outbound, routeId, stream, newSession)
+                    status = retry.first
+                    input = retry.second
+                    err = retry.third
                 }
-            }
-        }
-
-        // ★ 沙箱 404「Not found」：服务端已把缓存里的 sandboxId 清掉（长时间空闲 / 被回收），
-        //   而 ensure() 只看 endTimestamp 判断过期，本地还以为它活着 → 一直打同一个死沙箱。
-        //   回应：从沙箱列表重新挑一个（或重新申请）并重试一次。
-        //   ★ 重试不要求「新 id 与旧 id 不同」：list 里可能还挂着那个已回收的旧沙箱，
-        //     ensure() 选中它 id 就没变化，但重新 wake 之后它可能已被重建；也可能确实没变
-        //     （服务端列表缓存）。不管怎样，多打一次比直接 503 强。
-        if (status == 404 || err.contains("Not found", ignoreCase = true)) {
-            hooks.onLog("AutoClaw 沙箱 ${box.id.take(12)} 已失效（404），重新申请后重试")
-            val fresh = sandbox.forceApply(usedCred, excludeId = box.id)
-                ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
-            if (fresh != null) {
-                box = fresh
-                sandbox.wake(usedCred, box)
-                hooks.onAccountUpdated(
-                    account.copy(
-                        secret = usedCred.copy(
-                            sandboxId = fresh.id,
-                            sandboxEndpoint = fresh.endpoint,
-                            sandboxEnd = fresh.endTimestamp,
-                        ).toSecret(),
-                    ),
-                )
-                val retry = sandbox.chat(
-                    usedCred, box, outbound, stream,
-                    backendModel = AutoClawConstants.bodyModel(routeId),
-                )
-                status = retry.first
-                input = retry.second
-                err = retry.third
             }
         }
 
@@ -362,23 +285,11 @@ internal class AutoClawProvider(
             return FailedChatCall(if (status == 0) 0 else status, mapError(status, err))
         }
 
-        // 4) 沙箱端点可能轮换，把最新的沙箱信息写回账号
-        if (box.id != credential.sandboxId || box.endpoint != credential.sandboxEndpoint) {
-            runCatching {
-                hooks.onAccountUpdated(
-                    account.copy(
-                        secret = credential.copy(
-                            sandboxId = box.id,
-                            sandboxEndpoint = box.endpoint,
-                            sandboxEnd = box.endTimestamp,
-                        ).toSecret(),
-                    ),
-                )
-            }
-        }
-
         if (!stream) {
-            val text = runCatching { input.readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+            // 上游被强制 stream，本地聚合成完整 JSON 再交回去
+            val text = runCatching {
+                sandbox.aggregateSse(input, modelKey)
+            }.getOrDefault("")
             return AggregatedChatCall(status, text)
         }
         return StreamingChatCall(status, input) { runCatching { input.close() } }
