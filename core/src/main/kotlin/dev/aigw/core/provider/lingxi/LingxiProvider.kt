@@ -96,6 +96,39 @@ class LingxiProvider(
 
     private val catalogs = java.util.concurrent.ConcurrentHashMap<String, CatalogCache>()
 
+    // ------------------------------------------------------------------ 网页版会话复用
+
+    /**
+     * 网页 aigc 平面的**服务端按 session 记忆**（对照 magpie：`服务端按 session 记忆`）。
+     *
+     * ★ 2026-12-18 用户实测：旧实现**每问一句就新建一个 session**，
+     *   服务端没有上下文，我们又自己把整段历史压进 question → 模型看到的是
+     *   一份「没有结尾」的对话记录，只能接着复读上一条 assistant 的话（「跟个傻子一样无限复读」）。
+     *
+     * 现在按账号复用同一个 session：
+     * - 同一段对话继续问 → 沿用 session，**只发新增的那条消息**（服务端记得前文）
+     * - 换了话题 / 历史被截断 / 会话失效 → 新建 session，发完整历史
+     * - 该账号已有请求在飞（同会话并发会 event:error）→ 临时新开一个会话，不覆盖缓存
+     */
+    internal class WebSession(
+        val sessionId: String,
+        /** 已经发进这个 session 的消息条数（下次只发它之后的新增）。 */
+        val sentCount: Int,
+        /** 前 [sentCount] 条消息的指纹：不一致说明换了对话或被截断，不能复用。 */
+        val prefixHash: String,
+        val at: Long,
+    )
+
+    private val webSessions = java.util.concurrent.ConcurrentHashMap<String, WebSession>()
+    private fun prefixHash(msgs: com.google.gson.JsonArray, count: Int): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (i in 0 until count.coerceAtMost(msgs.size())) {
+            digest.update(msgs.get(i).toString().toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     override fun invalidateModelCache() {
         catalogs.clear()
     }
@@ -329,14 +362,19 @@ class LingxiProvider(
         //   对外只有 `lingxi-web/free` 一个模型名，这里不能把 "free" 发给上游。
         val model = LingxiConstants.DEFAULT_MODEL
 
-        val question = runCatching {
-            val msgs = JsonParser.parseString(openAiBody).asJsonObject.getAsJsonArray("messages")
-            LingxiPrompt.build(msgs)
-        }.getOrDefault("你好")
+        val reqObj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
+        val msgs = reqObj?.get("messages")?.takeIf { it.isJsonArray }?.asJsonArray
+
+        // ★ 会话复用（2026-12-18）：服务端按 session 记忆上下文。
+        //   旧实现每轮 `createSession` 新建 → 服务端没上下文，我们又把整段历史压进 question
+        //   → 模型看到「没有结尾」的对话记录，只能接着复读上一条 assistant 的话。
+        val uid = account.uid
+        val slice = reusableSlice(uid, msgs)
+        val toSend: com.google.gson.JsonArray = slice ?: (msgs ?: com.google.gson.JsonArray())
+        val question = runCatching { LingxiPrompt.build(toSend) }.getOrDefault("你好")
 
         // ★ 网页 aigc 平面没有 tools 字段：把工具清单写成「工具协议」段拼进 question，
         //   模型按信封 <|FunctionCallBegin|>…<|FunctionCallEnd|> 回工具调用（对照 magpie）。
-        val reqObj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
         val toolsArr = reqObj?.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
         val tools = if (toolsArr != null && toolsArr.size() > 0) LingxiToolBridge.filterTools(toolsArr) else null
         val allowedNames: Set<String> = tools?.let { arr ->
@@ -347,17 +385,86 @@ class LingxiProvider(
             }.toSet()
         } ?: emptySet()
         val questionWithTools = if (tools != null) LingxiToolBridge.appendToolProtocol(question, tools) else question
-
         val payload = LingxiPrompt.payload(questionWithTools, model, LingxiPrompt.effortOf(openAiBody))
 
-        // 每次对话各建一个会话（网页 aigc 平面：同会话并发会返回 event:error）
+        val sessionId: String?
+        val reuse: Boolean
+        if (slice != null) {
+            sessionId = webSessions[uid]?.sessionId
+            reuse = sessionId != null
+        } else {
+            sessionId = null
+            reuse = false
+        }
+        val useSession = sessionId ?: createSession(cred, model)
+        if (useSession == null) return FailedChatCall(502, "创建会话失败")
+
         val result = trySend(
-            cred, payload = payload, streaming = streaming, model = model,
+            cred, sessionId = useSession, payload = payload, streaming = streaming, model = model,
             allowedTools = allowedNames, toolBridge = tools != null,
         )
         return when (result) {
-            is Ok -> result.call
-            is Fatal -> result.failure
+            is Ok -> {
+                rememberWebSession(uid, useSession, reuse, msgs, total = msgs?.size() ?: 0)
+                result.call
+            }
+            is Fatal -> {
+                // 复用失败（会话过期/冲突）：丢掉缓存，下一轮重建
+                if (reuse) webSessions.remove(uid)
+                result.failure
+            }
+        }
+    }
+
+    /**
+     * 判断这一轮能不能沿用缓存 session。
+     *
+     * 可复用条件：
+     * - 该账号有缓存 session；
+     * - 缓存时记录的前缀指纹与当前 messages 的前 [sentCount] 条一致（同一条对话，没换话题/没被截断）；
+     * - 新增部分（`msgs[sentCount..]`）去掉开头的 assistant 消息（那是服务端自己刚说的，
+     *   不用回发）之后**只剩 user 消息** —— 有 tool 结果/别的角色就说明是工具轮再入，
+     *   服务端记忆跟客户端对不上，宁可新开会话发完整历史。
+     *
+     * @return 可复用时返回「只含新增 user 消息」的数组；否则 null（调用方新建会话 + 发全history）。
+     */
+    internal fun reusableSlice(uid: String, msgs: com.google.gson.JsonArray?): com.google.gson.JsonArray? {
+        val s = webSessions[uid] ?: return null
+        if (msgs == null || msgs.size() <= s.sentCount || s.sentCount <= 0) return null
+        if (prefixHash(msgs, s.sentCount) != s.prefixHash) return null
+        var i = s.sentCount
+        // 跳过服务端自己产出的 assistant 消息
+        while (i < msgs.size()) {
+            val role = runCatching { msgs.get(i).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
+            if (role == "assistant") i++ else break
+        }
+        if (i >= msgs.size()) return null
+        val out = com.google.gson.JsonArray()
+        for (j in i until msgs.size()) {
+            val role = runCatching { msgs.get(j).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
+            if (role != "user") return null
+            out.add(msgs.get(j))
+        }
+        return if (out.size() == 0) null else out
+    }
+
+    /** 成功一轮后登记/推进缓存（新建或复用都会走到）。 */
+    internal fun rememberWebSession(
+        uid: String,
+        sessionId: String,
+        reuse: Boolean,
+        msgs: com.google.gson.JsonArray?,
+        total: Int,
+    ) {
+        if (msgs == null || total <= 0) return
+        val hash = prefixHash(msgs, total)
+        synchronized(this) {
+            val cur = webSessions[uid]
+            if (reuse && cur != null && cur.sessionId == sessionId) {
+                webSessions[uid] = WebSession(sessionId, total, hash, System.currentTimeMillis())
+            } else if (cur == null || cur.sessionId != sessionId) {
+                webSessions[uid] = WebSession(sessionId, total, hash, System.currentTimeMillis())
+            }
         }
     }
 
@@ -367,13 +474,14 @@ class LingxiProvider(
 
     private fun trySend(
         cred: LingxiCredential,
+        sessionId: String,
         payload: String,
         streaming: Boolean,
         model: String,
         allowedTools: Set<String> = emptySet(),
         toolBridge: Boolean = false,
     ): Attempt {
-        val session = createSession(cred, model) ?: return Fatal(FailedChatCall(502, "创建会话失败"))
+        val session = sessionId
 
         val conn = try {
             HttpSupport.open(
