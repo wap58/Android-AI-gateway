@@ -276,7 +276,7 @@ internal class AutoClawProvider(
         //      endTimestamp，本地还以为它活着 → 这时必须重建，否则后面 chat 必然 404。
         if (!sandbox.wake(usedCred, box)) {
             hooks.onLog("AutoClaw 唤醒失败（沙箱可能已回收），重建沙箱")
-            val rebuilt = sandbox.forceApply(usedCred) ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
+            val rebuilt = sandbox.forceApply(usedCred, excludeId = box.id) ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
             if (rebuilt != null) {
                 box = rebuilt
                 sandbox.wake(usedCred, box)
@@ -333,7 +333,7 @@ internal class AutoClawProvider(
         //     （服务端列表缓存）。不管怎样，多打一次比直接 503 强。
         if (status == 404 || err.contains("Not found", ignoreCase = true)) {
             hooks.onLog("AutoClaw 沙箱 ${box.id.take(12)} 已失效（404），重新申请后重试")
-            val fresh = sandbox.forceApply(usedCred)
+            val fresh = sandbox.forceApply(usedCred, excludeId = box.id)
                 ?: sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
             if (fresh != null) {
                 box = fresh

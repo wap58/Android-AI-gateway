@@ -31,6 +31,8 @@ internal class AutoClawSandbox(
         val id: String,
         val endpoint: String,
         val endTimestamp: Long,
+        /** sandbox_status / runtime_status（running / sleeping / …），未知为空串。 */
+        val status: String = "",
     )
 
     // ------------------------------------------------------------------ 端点归一化
@@ -100,6 +102,7 @@ internal class AutoClawSandbox(
                 id = id,
                 endpoint = o.str("sandbox_endpoint"),
                 endTimestamp = o.num("end_timestamp")?.toLong() ?: 0L,
+                status = o.str("sandbox_status").ifEmpty { o.str("runtime_status") },
             )
         }
     }
@@ -112,7 +115,7 @@ internal class AutoClawSandbox(
             hooks("AutoClaw 申请沙箱 HTTP $status：${text.take(200)}")
             return false
         }
-        hooks("AutoClaw 已申请沙箱")
+        hooks("AutoClaw 已申请沙箱：${text.take(300)}")
         return true
     }
 
@@ -166,11 +169,18 @@ internal class AutoClawSandbox(
      * ensure() 只在 list 为空时才 apply；但服务端回收沙箱后 list 里可能还挂着它，
      * 于是永远轮不到 apply -> 一直 404。这里无条件申请，然后再 list 挑一个。
      */
-    fun forceApply(credential: AutoClawCredential): Box? {
+    fun forceApply(credential: AutoClawCredential, excludeId: String = ""): Box? {
         if (!apply(credential)) return null
         val list = list(credential)
         if (list.isEmpty()) return null
-        return list.firstOrNull { it.endTimestamp == 0L || it.endTimestamp > nowSeconds() } ?: list.first()
+        hooks("AutoClaw 申请后沙箱列表 ${list.size} 个：" + list.joinToString { "${it.id.take(12)}|${it.status.ifEmpty { "?" }}|ep=${if (it.endpoint.isNotEmpty()) "有" else "空"}|${if (it.endTimestamp == 0L || it.endTimestamp > nowSeconds()) "有效" else "过期"}" })
+        // 排除已知失效的那个：list 里可能同时挂着僵尸项 + 新建的，挑到旧的还是 404。
+        // 优先「未过期且不是已知失效」；再看 status（running 优先）；最后退到任意非失败项。
+        val fresh = list.filter { it.id != excludeId && (it.endTimestamp == 0L || it.endTimestamp > nowSeconds()) }
+        return fresh.firstOrNull { it.status.equals("running", ignoreCase = true) }
+            ?: fresh.firstOrNull()
+            ?: list.firstOrNull { it.id != excludeId }
+            ?: list.first()
     }
 
     // ------------------------------------------------------------------ 推理
