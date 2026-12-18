@@ -686,10 +686,17 @@ class AppViewModel(
             val providerError = catalog.failures.entries.joinToString("；") { "${it.key}：${it.value}" }
             val keepOld = catalog.models.isEmpty()
             if (keepOld) {
+                // ★ 只有真的「有东西失败」才报错。全空但没有任何 failure（例如账号全清、
+                //   所有供应商都还没登录）属于正常状态，不该在模型页顶一条红色报错。
+                val realError = listOf(error, providerError).filter { it.isNotEmpty() }.joinToString("；")
+                val hasModelsToKeep = _state.value.models.isNotEmpty()
                 _state.value = _state.value.copy(
                     modelsLoading = false,
-                    modelsError = listOf(error, providerError).filter { it.isNotEmpty() }
-                        .joinToString("；").ifEmpty { "本次没有取到任何模型，先显示上次的列表" },
+                    modelsError = when {
+                        realError.isNotEmpty() -> realError
+                        hasModelsToKeep -> "本次没有取到任何模型，先显示上次的列表"
+                        else -> ""
+                    },
                     busy = if (quiet) _state.value.busy else "",
                 )
                 pruneStaleExposure(catalog.models)
