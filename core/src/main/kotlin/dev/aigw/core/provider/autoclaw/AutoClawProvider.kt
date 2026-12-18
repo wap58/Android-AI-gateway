@@ -307,6 +307,34 @@ internal class AutoClawProvider(
             }
         }
 
+        // ★ 沙箱 404「Not found」：服务端已把缓存里的 sandboxId 清掉（长时间空闲 / 被回收），
+        //   而 ensure() 只看 endTimestamp 判断过期，本地还以为它活着 → 一直打同一个死沙箱。
+        //   回应：从沙箱列表重新挑一个（或重新申请）并重试一次。
+        if (status == 404 || err.contains("Not found", ignoreCase = true)) {
+            hooks.onLog("AutoClaw 沙箱 ${box.id.take(12)} 已失效（404），重新申请后重试")
+            val fresh = sandbox.ensure(usedCred.copy(sandboxId = "", sandboxEndpoint = "", sandboxEnd = 0L))
+            if (fresh != null && fresh.id != box.id) {
+                box = fresh
+                sandbox.wake(usedCred, box)
+                hooks.onAccountUpdated(
+                    account.copy(
+                        secret = usedCred.copy(
+                            sandboxId = fresh.id,
+                            sandboxEndpoint = fresh.endpoint,
+                            sandboxEnd = fresh.endTimestamp,
+                        ).toSecret(),
+                    ),
+                )
+                val retry = sandbox.chat(
+                    usedCred, box, outbound, stream,
+                    backendModel = AutoClawConstants.bodyModel(routeId),
+                )
+                status = retry.first
+                input = retry.second
+                err = retry.third
+            }
+        }
+
         if (status !in 200..299 || input == null) {
             hooks.onLog("AutoClaw 对话失败 HTTP $status：${err.take(300)}")
             return FailedChatCall(if (status == 0) 0 else status, mapError(status, err))
