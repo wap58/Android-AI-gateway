@@ -79,6 +79,8 @@ class GatewayHttpServer(
                 // 临时：看连续签到与补签卡状态
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/streak" -> dbgStreak(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/autoclaw-ledger" -> dbgAutoClawLedger(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/logs" -> dbgLogs(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/doubao" -> dbgDoubao(session)
                 // 临时诊断：小浣熊新签到机制（阿里云验证码）的 prepare/claim 探测
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/raccoon-claim" -> dbgRaccoonClaim(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/credits" || uri == "/credits" || uri == "/v1/v1/credits" -> credits(session)
@@ -260,6 +262,36 @@ class GatewayHttpServer(
             out.addProperty("status", st)
             out.addProperty("body", txt.take(200_000))
         }.onFailure { out.addProperty("error", it.message ?: it.javaClass.simpleName) }
+        return json(200, out.toString())
+    }
+
+    /**
+     * 诊断：GET /v1/dbg/doubao —— 豆包工作账号状态（cookie 是否可解析、deviceId 补齐、额度）。
+     * 只返回摘要（cookie 不落地、不打印）。
+     */
+    private fun dbgDoubao(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!isLocalhost(session)) return json(403, "{}")
+        val out = com.google.gson.JsonObject()
+        val prov = engine.registry.get(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
+        out.addProperty("providerRegistered", prov != null)
+        val checkinEntries = runCatching { engine.doubaoAccounts.all() }.getOrDefault(emptyList())
+        out.addProperty("checkinAccounts", checkinEntries.size)
+        val poolAccounts = engine.accounts(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
+        out.addProperty("poolAccounts", poolAccounts.size)
+        val arr = com.google.gson.JsonArray()
+        for (a in poolAccounts) {
+            val raw = engine.account(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID, a.uid)?.secret.orEmpty()
+            val cred = dev.aigw.core.provider.doubaowork.DoubaoWorkCredential.parse(raw)
+            arr.add(com.google.gson.JsonObject().apply {
+                addProperty("uid", a.uid)
+                addProperty("nickname", a.nickname)
+                addProperty("hasSession", cred?.hasSession == true)
+                addProperty("deviceId", cred?.deviceId?.take(6) ?: "")
+                addProperty("credits", a.credits)
+                addProperty("creditsKnown", a.creditsKnown)
+            })
+        }
+        out.add("accounts", arr)
         return json(200, out.toString())
     }
 
