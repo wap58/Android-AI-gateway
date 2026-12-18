@@ -133,14 +133,14 @@ fun TaskCenterScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> U
             return@PageScaffold
         }
 
-        // ★ 豆包：不是 provider，单独一组。
-        //   豆包没法做对话反代（设备指纹 + CSP nonce，纯 HTTP 过不去），
-        //   所以不进账号池、不出现在模型路由里，只在任务中心做签到。
+        // ★ 豆包签到账号（独立表）：签到走页面上下文里发请求。
+        //   对话反代已上线（doubaowork 供应商），同一份 Cookie 会自动同步进账号池，
+        //   所以这里只负责签到与额度刷新。
         SectionCard(enterIndex = 2) {
             SectionLabel("豆包")
             if (state.doubaoAccounts.isEmpty()) {
                 Text(
-                    text = "还没有豆包账号。豆包只支持签到，不提供对话（上游需要客户端设备指纹）。",
+                    text = "还没有豆包账号。登录后 Cookie 会同时用于对话（豆包工作供应商）与这里签到。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

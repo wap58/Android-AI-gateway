@@ -58,7 +58,8 @@ object DoubaoWorkUi : ProviderUi {
             SectionLabel("登录豆包工作")
             Text(
                 text = "在 www.doubao.com 登录后，从浏览器 F12 里复制完整 Cookie（至少含 sessionid / sessionid_ss）。" +
-                    "也可粘贴 JSON（含 deviceId、webId）。",
+                    "也可粘贴 JSON（含 deviceId、webId）。\n" +
+                    "已经在「任务中心」登录过豆包的，Cookie 会自动同步过来，不用再粘一次。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

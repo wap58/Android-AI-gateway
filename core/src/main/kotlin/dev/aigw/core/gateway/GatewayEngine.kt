@@ -1,6 +1,8 @@
 package dev.aigw.core.gateway
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import dev.aigw.core.pool.AccountPool
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.pool.PoolSummary
@@ -396,10 +398,10 @@ class GatewayEngine(
     }
 
     /**
-     * 豆包签到账号（**不是 provider**）。
+     * 豆包签到账号表（**不是 provider**，历史包袱：接入对话反代之前只做签到）。
      *
-     * 豆包没法做对话反代（设备指纹 + CSP nonce，纯 HTTP 过不去），
-     * 所以它不进账号池、不出现在模型路由里，只在任务中心以独立分组出现。
+     * 现在 `doubaowork` 是正式 provider，两者共用同一份 Cookie；
+     * [syncDoubaoWorkAccounts] 会把这里的账号自动同步进账号池。
      */
     val doubaoAccounts: dev.aigw.core.provider.doubao.DoubaoAccountStore by lazy {
         dev.aigw.core.provider.doubao.DoubaoAccountStore(store)
@@ -421,6 +423,8 @@ class GatewayEngine(
     init {
         if (registerBuiltins) registerBuiltinProviders(this)
         reloadCustomProviders()
+        // 已有豆包签到账号 → 自动同步进 doubaowork 账号池（老用户不必重新贴 Cookie）
+        runCatching { syncDoubaoWorkAccounts() }
         installProxy()
         sanitizer.reloadPipeline(securitySettings.extraWords)
         lastAutoPurgeDay = nowMillis() / DAY_MILLIS
@@ -1046,7 +1050,27 @@ class GatewayEngine(
     fun removeAccount(providerId: String, uid: String): Boolean {
         val removed = pool.remove(providerId, uid)
         if (removed) log("已删除账号：$providerId/$uid")
+        // ★ 删了豆包工作账号就记一笔「别再自动同步回来」（否则下次启动同步会把它复活）
+        if (removed && providerId == dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID) {
+            suppressDoubaoWork(uid)
+        }
         return removed
+    }
+
+    /** 被用户手动删掉的豆包工作账号 uid（同步时跳过）。 */
+    private val doubaoWorkSuppressed: MutableSet<String> by lazy {
+        val raw = store.read(DOUBAO_SUPPRESSED_KEY).orEmpty()
+        runCatching {
+            JsonParser.parseString(raw).asJsonArray.mapNotNull {
+                it.takeIf { e -> e.isJsonPrimitive }?.asString
+            }.toMutableSet()
+        }.getOrDefault(mutableSetOf())
+    }
+
+    private fun suppressDoubaoWork(uid: String) {
+        if (doubaoWorkSuppressed.add(uid)) {
+            store.write(DOUBAO_SUPPRESSED_KEY, JsonArray().apply { doubaoWorkSuppressed.forEach { add(it) } }.toString())
+        }
     }
 
     /**
@@ -1338,7 +1362,62 @@ class GatewayEngine(
                 cookie = cookie,
             ),
         )
+        // ★ 同一份 Cookie 就是对话反代（doubaowork）的登录态 → 自动同步进账号池，
+        //   用户不需要为对话再粘一次 Cookie（2026-12-19 用户指出）。
+        syncDoubaoWorkAccounts()
         return true
+    }
+
+    /**
+     * 把**豆包签到账号**同步进 `doubaowork` 供应商的账号池。
+     *
+     * 豆包签到账号存在独立表 `doubao/checkin/accounts`（当年豆包不做反代）；
+     * 现在 `doubaowork` 对话反代上线，两者用的是同一份登录 Cookie，
+     * 不自动同步就会出现「明明已经登过豆包、却要我再贴一次 Cookie」。
+     *
+     * 规则：签到表里有、账号池里没有的 → 新增；已有的 → 只更新凭证（保留停用状态）。
+     * 不反向删除（用户在池里删掉的账号不会被这里塞回来）。
+     *
+     * @return 实际新增的账号数。
+     */
+    fun syncDoubaoWorkAccounts(): Int {
+        val provider = registry.get(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
+            ?: return 0
+        var added = 0
+        for (entry in runCatching { doubaoAccounts.all() }.getOrDefault(emptyList())) {
+            if (!DoubaoCheckin.cookieUsable(entry.cookie)) continue
+            val cred = dev.aigw.core.provider.doubaowork.DoubaoWorkCredential.parse(entry.cookie)
+                ?: continue
+            val uid = cred.accountId.ifEmpty { "db_" + entry.uid }
+            val secret = JsonObject().apply {
+                addProperty("cookie", cred.cookie)
+                if (cred.deviceId.isNotEmpty()) addProperty("deviceId", cred.deviceId)
+                if (cred.webId.isNotEmpty()) addProperty("webId", cred.webId)
+            }.toString()
+            if (uid in doubaoWorkSuppressed) continue
+            val existing = pool.account(provider.id, uid)
+            if (existing != null) {
+                // 只更新凭证，不动用户的启用/停用选择
+                if (existing.secret != secret) {
+                    pool.saveAccount(existing.copy(secret = secret))
+                }
+                continue
+            }
+            pool.upsert(
+                ProviderAccount(
+                    providerId = provider.id,
+                    uid = uid,
+                    nickname = entry.nickname.ifEmpty { "豆包 " + uid.takeLast(4) },
+                    secret = secret,
+                ),
+            )
+            added++
+        }
+        if (added > 0) {
+            log("豆包工作账号已从签到账号自动同步：新增 $added 个")
+            onAccountsChanged?.invoke()
+        }
+        return added
     }
 
     fun performActionAll(
@@ -2492,6 +2571,9 @@ class GatewayEngine(
     }
 
     private companion object {
+        /** 用户手动删掉的豆包工作账号 uid（同步时不复活）。 */
+        const val DOUBAO_SUPPRESSED_KEY = "doubao/work/suppressed"
+
         /**
          * 官方「自动选模型」的场景条目 ID（小写比较）。
          *
