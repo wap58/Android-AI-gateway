@@ -210,6 +210,27 @@ interface Provider {
 }
 
 /**
+ * 同一个供应商在**模型页**拆成多个路由前缀（分组）的扩展点。
+ *
+ * 与 [RegionAwareSupport] 的区别：后者按**账号的区域**拆（cn/global 各自只有本区账号），
+ * 这里拆的是「同一批账号、不同的调用通路」，分组名是 provider 自定义的频道 id
+ * （如灵犀的 `web` 频道 = 网页 aigc 平面 0 智点）。
+ *
+ * 分组在模型页显示为「<displayName>（<组名>）」，对外前缀 `<providerId>-<channel>`
+ * （如 `lingxi-web/...`），客户端拿这个前缀调用时网关把频道 id 传回 [openChat]。
+ */
+interface ChannelGroupSupport {
+    /** 分组（频道）列表：`id to 显示名`，如 `web to "网页版"`。 */
+    fun channelGroups(): List<Pair<String, String>>
+
+    /** 该频道下的模型列表。 */
+    fun listChannelModels(account: ProviderAccount?, channel: String): ProviderModelCatalogView
+
+    /** 在指定频道下发起对话（channel == "" 表示默认频道，走 [openChat]）。 */
+    fun openChatInChannel(account: ProviderAccount, openAiBody: String, channel: String): ChatCall
+}
+
+/**
  * 账号有区域之分的供应商（如 WorkBuddy 的国内 cn / 国外 global）。
  *
  * 区域型供应商在模型页拆成多个独立前缀（`codebuddy-cn`、`codebuddy-global`），

@@ -3,6 +3,7 @@ package dev.aigw.core.provider.lingxi
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dev.aigw.core.provider.AuthKind
+import dev.aigw.core.provider.ChannelGroupSupport
 import dev.aigw.core.provider.ChatCall
 import dev.aigw.core.provider.CreditInfo
 import dev.aigw.core.provider.ErrorKind
@@ -40,7 +41,7 @@ import java.util.Locale
  */
 class LingxiProvider(
     private val nowMillis: () -> Long = System::currentTimeMillis,
-) : Provider {
+) : Provider, ChannelGroupSupport {
 
     override val id: String = ID
     override val displayName: String = "WPS 灵犀"
@@ -232,12 +233,40 @@ class LingxiProvider(
         return stripped.ifEmpty { LingxiConstants.DEFAULT_MODEL }
     }
 
+    // ------------------------------------------------------------------ 模型分组：网页版
+
+    /**
+     * 灵犀的模型页有两个分组（同 WorkBuddy 的国内/国外双组，但这里是「同一批账号、不同通路」）：
+     * - 默认分组 `lingxi/`        → 桌面端 cowork 平面（扣智点）
+     * - `lingxi-web/`（「网页版」）→ 网页 aigc 平面（0 智点）
+     *
+     * 两个分组共用同一份账号池（账号只在「WPS 灵犀」一张卡里管理）。
+     */
+    override fun channelGroups(): List<Pair<String, String>> = listOf(CHANNEL_WEB to "网页版")
+
+    override fun listChannelModels(account: ProviderAccount?, channel: String): ProviderModelCatalogView {
+        if (channel != CHANNEL_WEB) return listModels(account)
+        val view = listModels(account)
+        if (view.models.isEmpty()) return view
+        // 网页版与主分组同目录（同一份 plans），只是每条模型的说明被标成网页版；
+        // 不重拉上游：直接复用主分组的缓存结果。
+        return view.copy(models = view.models.map { m ->
+            m.copy(extra = m.extra + ("desc" to "网页版 · " + m.extra["desc"].orEmpty()))
+        })
+    }
+
+    override fun openChatInChannel(account: ProviderAccount, openAiBody: String, channel: String): ChatCall {
+        if (channel == CHANNEL_WEB) return openChatWeb(account, openAiBody)
+        return openChat(account, openAiBody)
+    }
+
     // ------------------------------------------------------------------ 对话
 
     /**
      * 对话：**桌面端 cowork 平面（会扣智点）**。
      *
-     * 2026-12-18 起主节点改走这条（网页 aigc 0 智点平面拆到 [LingxiWebProvider]）。
+     * 2026-12-18 起主节点走桌面端 cowork 平面（扣智点）；网页 aigc 平面作为
+     * `lingxi-web`（「网页版」）模型分组，见 [channelGroups]。
      * 流程：cowork/sessions 建会话 → credits/runs 领 run → agent-runtime/chat/completions 流式。
      * 任一环失败按错误语义返回；此路每次对话都会消耗智点。
      */
@@ -274,6 +303,112 @@ class LingxiProvider(
         }
         return StreamingChatCall(status, stream) { runCatching { stream.close() } }
     }
+
+    // ------------------------------------------------------------------ 网页 aigc 平面（0 智点，lingxi-web 分组）
+
+    /** 网页 aigc 平面（0 智点）的对话。 */
+    private fun openChatWeb(account: ProviderAccount, openAiBody: String): ChatCall {
+        val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
+        val streaming = LingxiPrompt.isStreaming(openAiBody)
+        val model = LingxiPrompt.modelOf(openAiBody)
+
+        val question = runCatching {
+            val msgs = JsonParser.parseString(openAiBody).asJsonObject.getAsJsonArray("messages")
+            LingxiPrompt.build(msgs)
+        }.getOrDefault("你好")
+
+        val payload = LingxiPrompt.payload(question, model, LingxiPrompt.effortOf(openAiBody))
+
+        // 每次对话各建一个会话（网页 aigc 平面：同会话并发会返回 event:error）
+        val result = trySend(cred, payload = payload, streaming = streaming, model = model)
+        return when (result) {
+            is Ok -> result.call
+            is Fatal -> result.failure
+        }
+    }
+
+    private sealed interface Attempt
+    private class Ok(val call: ChatCall) : Attempt
+    private class Fatal(val failure: ChatCall) : Attempt
+
+    private fun trySend(
+        cred: LingxiCredential,
+        payload: String,
+        streaming: Boolean,
+        model: String,
+    ): Attempt {
+        val session = createSession(cred, model) ?: return Fatal(FailedChatCall(502, "创建会话失败"))
+
+        val conn = try {
+            HttpSupport.open(
+                url = LingxiConstants.completionsUrl(session),
+                method = "POST",
+                headers = completionsHeaders(cred.chatCookie),
+                body = payload,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS,
+                allowCompression = false,
+            )
+        } catch (e: Exception) {
+            return Fatal(FailedChatCall(0, e.message ?: "连接失败"))
+        }
+
+        val status = try {
+            conn.responseCode
+        } catch (e: Exception) {
+            conn.disconnect()
+            return Fatal(FailedChatCall(0, e.message ?: "连接失败"))
+        }
+
+        if (status !in 200..299) {
+            val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
+                .getOrDefault("" to false)
+            HttpSupport.release(conn, fullyRead)
+            return Fatal(FailedChatCall(status, body))
+        }
+
+        val input = conn.inputStream
+        val transformer = LingxiSseTransformer(input, model) { conn.disconnect() }
+        val transformed = transformer.start()
+        return if (streaming) {
+            Ok(StreamingChatCall(status, transformed) { transformer.close() })
+        } else {
+            Ok(LingxiAggregatedCall(status, transformed) { conn.disconnect() })
+        }
+    }
+
+    private fun createSession(cred: LingxiCredential, sessionMode: String = ""): String? {
+        val body = if (sessionMode.isEmpty()) "{}" else JsonObject().apply {
+            addProperty("session_mode", sessionMode)
+        }.toString()
+        val conn = runCatching {
+            HttpSupport.open(
+                url = LingxiConstants.SESSIONS_URL,
+                method = "POST",
+                headers = completionJsonHeaders(cred.chatCookie),
+                body = body,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS,
+            )
+        }.getOrNull() ?: return null
+
+        return try {
+            if (conn.responseCode !in 200..299) {
+                HttpSupport.release(conn, false)
+                return null
+            }
+            val (text, fullyRead) = HttpSupport.readLimitedTracked(conn.inputStream, 512 * 1024)
+            HttpSupport.release(conn, fullyRead)
+            JsonParser.parseString(text).asJsonObject
+                .getAsJsonObject("data")
+                ?.get("session_id")?.asString
+                ?.takeIf { it.isNotEmpty() }
+        } catch (e: Exception) {
+            runCatching { conn.disconnect() }
+            null
+        }
+    }
+
 
     // ------------------------------------------------------------------ 额度
 
@@ -604,11 +739,22 @@ class LingxiProvider(
         "Accept" to "application/json, text/plain, */*",
     )
 
+    private fun completionsHeaders(cookie: String): Map<String, String> =
+        completionJsonHeaders(cookie) + mapOf(
+            "X-Cc-Version" to LingxiConstants.X_CC_VERSION,
+            "X-Client-Type" to LingxiConstants.X_CLIENT_TYPE,
+            "X-Cc-Entrance" to LingxiConstants.X_CC_ENTRANCE,
+            "Accept" to "text/event-stream",
+        )
+
     private fun completionJsonHeaders(cookie: String): Map<String, String> =
         baseHeaders(cookie) + mapOf("Content-Type" to "application/json")
 
     companion object {
         const val ID = "lingxi"
+
+        /** 网页 aigc（0 智点）分组的频道 id；模型页显示为「网页版」。 */
+        const val CHANNEL_WEB = "web"
 
         const val CHECKIN_ACTION = "checkin"
 

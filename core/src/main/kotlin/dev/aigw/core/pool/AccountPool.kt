@@ -127,6 +127,28 @@ class AccountPool(
     }
 
     /**
+     * 只改账号的显示名称（备注），**不动**凭证、启用状态、禁用状态与优先级。
+     *
+     * 不能用 [upsert] 代替：upsert 会把 disabled 清掉（那是「重新登录=新凭证」的语义），
+     * 用户只是改个备注却把已停用的号重新启用了。
+     *
+     * @return true 表示找到了账号并已改名。
+     */
+    fun setNickname(providerId: String, uid: String, nickname: String): Boolean {
+        val found = lock.write {
+            val entry = entries[keyOf(providerId, uid)]
+            if (entry == null) false else {
+                entry.account = entry.account.copy(nickname = nickname)
+                true
+            }
+        }
+        if (found) {
+            lock.read { entries[keyOf(providerId, uid)]?.account }?.let { persistAccount(it) }
+        }
+        return found
+    }
+
+    /**
      * 迁移账号标识：把 [oldUid] 的条目换成 [newAccount]（uid 变了，凭证与状态跟着走）。
      *
      * 用在 uid 口径变更后的自愈（如小浣熊曾把 JWT 的 iss 当 uid 导致多账号共用一个 key）。

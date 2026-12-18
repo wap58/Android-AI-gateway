@@ -150,7 +150,13 @@ data class GatewayStatus(
  *
  * [region] 非空时（区域型前缀，如 `codebuddy-cn/xxx`）选号只在该区域的账号中进行。
  */
-data class Route(val providerId: String, val model: String, val region: String? = null)
+data class Route(
+    val providerId: String,
+    val model: String,
+    val region: String? = null,
+    /** 频道分组（见 [dev.aigw.core.provider.ChannelGroupSupport]）；null = 默认频道。 */
+    val channel: String? = null,
+)
 
 /**
  * 浏览器登录入口的返回值。
@@ -1914,8 +1920,18 @@ class GatewayEngine(
     private fun fetchProviderModels(provider: Provider): ProviderModelsChunk {
         val chunk = try {
             val regionAware = provider as? dev.aigw.core.provider.RegionAwareSupport
-                ?: return pruneAutoModels(fetchWholeProviderModels(provider))
-            pruneAutoModels(fetchRegionalModels(provider, regionAware))
+            val base = if (regionAware != null) {
+                fetchRegionalModels(provider, regionAware)
+            } else {
+                fetchWholeProviderModels(provider)
+            }
+            // 频道分组（ChannelGroupSupport）：同一批账号、不同通路（如灵犀的「网页版」0 智点）
+            val grouped = provider as? dev.aigw.core.provider.ChannelGroupSupport
+            if (grouped == null) {
+                pruneAutoModels(base)
+            } else {
+                pruneAutoModels(appendChannelModels(provider, grouped, base))
+            }
         } catch (e: Exception) {
             logWarn("拉取模型目录失败（${provider.id}）：${e.message}")
             return ProviderModelsChunk(provider.id, emptyList(), e.message ?: "拉取失败")
@@ -2015,6 +2031,45 @@ class GatewayEngine(
         return ProviderModelsChunk(provider.id, models, if (models.isEmpty() || anyFallback) firstError else null)
     }
 
+    /**
+     * 频道分组的模型条目（见 [dev.aigw.core.provider.ChannelGroupSupport]）。
+     *
+     * 分组条目与默认分组**共用同一个账号池**，只是对外前缀不同（`lingxi-web/...`），
+     * 客户端拿这个前缀调用时网关把频道 id 传回 provider。
+     * 该 provider 没有可用账号时不分组（同区域型的约定：没账号支撑的分组只会误导用户）。
+     */
+    private fun appendChannelModels(
+        provider: Provider,
+        grouped: dev.aigw.core.provider.ChannelGroupSupport,
+        base: ProviderModelsChunk,
+    ): ProviderModelsChunk {
+        val picked = pool.pick(provider.id) ?: return base
+        val extra = ArrayList<RoutedModel>()
+        for ((channel, label) in grouped.channelGroups()) {
+            val view = try {
+                grouped.listChannelModels(picked, channel)
+            } catch (e: Exception) {
+                logWarn("拉取模型目录失败（${provider.id}/$channel）：${e.message}")
+                continue
+            }
+            for (model in view.models) {
+                if (settings.onlyUsableModels && provider.isInternalModel(model.id)) continue
+                extra.add(
+                    RoutedModel(
+                        provider.id,
+                        "${provider.displayName}（$label）",
+                        model,
+                        routePrefix = "${provider.id}-$channel",
+                        region = null,
+                        channel = channel,
+                        cached = view.fromFallback,
+                    ),
+                )
+            }
+        }
+        return if (extra.isEmpty()) base else base.copy(models = base.models + extra)
+    }
+
     /** 无区域概念的供应商：用池里挑出的那一个账号拉一份目录。 */
     private fun fetchWholeProviderModels(provider: Provider): ProviderModelsChunk {
         val view = fetchCatalog(provider, pool.pick(provider.id))
@@ -2061,7 +2116,8 @@ class GatewayEngine(
                 // 区域型前缀（如 codebuddy-cn/glm-5.2）：路由到该供应商并把区域约束带上，
                 // 选号只在该区域的账号中进行
                 val region = regionPrefixOf(rawPrefix.lowercase(), normalized)
-                return Route(normalized, subModel, region)
+                val channel = channelPrefixOf(rawPrefix.lowercase(), normalized)
+                return Route(normalized, subModel, region, channel)
             }
         }
 
@@ -2112,6 +2168,19 @@ class GatewayEngine(
      * - `workbuddy-cn` / `workbuddy-global`。
      * 非区域型前缀（如 `trae`、`google`）返回 null。
      */
+    /**
+     * 把路由前缀解析成频道分组（见 [dev.aigw.core.provider.ChannelGroupSupport]）。
+     *
+     * 形如 `lingxi-web` → channel="web"。非分组型供应商返回 null。
+     */
+    private fun channelPrefixOf(rawPrefixLower: String, providerId: String): String? {
+        val provider = registry.get(providerId) as? dev.aigw.core.provider.ChannelGroupSupport ?: return null
+        for ((channel, _) in provider.channelGroups()) {
+            if (rawPrefixLower == "${providerId.lowercase()}-${channel.lowercase()}") return channel
+        }
+        return null
+    }
+
     private fun regionPrefixOf(rawPrefixLower: String, providerId: String): String? {
         val provider = registry.get(providerId) as? dev.aigw.core.provider.RegionAwareSupport ?: return null
         for (region in provider.regions()) {
@@ -2242,7 +2311,12 @@ class GatewayEngine(
      *
      * 发送极轻量的探针请求，耗时低于 5000ms 返回正整数，超时或连接失败返回 -1L。
      */
-    fun probeModelLatency(providerId: String, modelId: String, region: String? = null): ProbeResult {
+    fun probeModelLatency(
+        providerId: String,
+        modelId: String,
+        region: String? = null,
+        channel: String? = null,
+    ): ProbeResult {
         val provider = registry.get(providerId)
             ?: return ProbeResult(-1L, "未知供应商 $providerId")
         val account = pickAccount(providerId, region = region)
@@ -2263,7 +2337,11 @@ class GatewayEngine(
 
         val start = System.currentTimeMillis()
         val call = try {
-            provider.openChat(account, probeBody)
+            if (channel != null && provider is dev.aigw.core.provider.ChannelGroupSupport) {
+                provider.openChatInChannel(account, probeBody, channel)
+            } else {
+                provider.openChat(account, probeBody)
+            }
         } catch (e: Exception) {
             val msg = e.message ?: "连接失败"
             logWarn("探测 $providerId/$resolvedModel 失败：$msg")
@@ -2299,6 +2377,8 @@ class GatewayEngine(
             // 4001「param is invalid」——这正是对话一直失败的根因。
             lower.startsWith("qoder-") -> "qoder"
             lower in listOf("loomy", "iflytek", "spark", "xf") -> "loomy"
+            // 频道分组前缀（lingxi-web）：归到 provider，频道 id 由 channelPrefixOf 解析
+            lower.startsWith("lingxi-") -> "lingxi"
             else -> if (lower.startsWith("custom:")) lower else null
         }
     }

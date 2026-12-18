@@ -18,6 +18,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -183,7 +186,56 @@ fun AccountCardShell(
                 actions = actions,
             )
         }
+        AccountNoteRow(account, providerId, actions)
         footer?.invoke()
+    }
+}
+
+/**
+ * 账号备注（显示名称）编辑。
+ *
+ * 有些上游给不出可读的账号名（如灵犀的 wps_sid 只能取出 `V02Spe22` 这种乱码），
+ * 用户没法在列表里认出是哪个号 → 这里提供一个可改的备注。
+ * 收起时只显示一行「备注：xxx」（有备注才显示）；点「备注」展开输入框保存。
+ */
+@Composable
+private fun AccountNoteRow(
+    account: AccountStatus,
+    providerId: String,
+    actions: ProviderUiActions,
+) {
+    var editing by remember(account.uid) { mutableStateOf(false) }
+    var text by remember(account.uid, account.nickname) { mutableStateOf(account.nickname) }
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = if (account.nickname.isNotEmpty()) "备注：${account.nickname}" else "备注：（未设置）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            ChoiceChip(if (editing) "取消" else "备注", false) { editing = !editing }
+        }
+        if (editing) {
+            androidx.compose.material3.OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text("备注名称") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ChoiceChip("保存", true) {
+                val name = text.trim()
+                if (name.isNotEmpty()) {
+                    actions.onRenameAccount(providerId, account.uid, name)
+                    editing = false
+                }
+            }
+        }
     }
 }
 

@@ -631,7 +631,13 @@ class GatewayHttpServer(
                 val attemptStart = System.currentTimeMillis()
                 attemptedUpstream = true
                 val call: ChatCall = try {
-                    provider.openChat(account, sanitized)
+                    // 频道分组（ChannelGroupSupport）：channel 非空时走该频道的通路
+                    val ch = currentRoute.channel
+                    if (ch != null && provider is dev.aigw.core.provider.ChannelGroupSupport) {
+                        provider.openChatInChannel(account, sanitized, ch)
+                    } else {
+                        provider.openChat(account, sanitized)
+                    }
                 } catch (e: Exception) {
                     val elapsed = System.currentTimeMillis() - attemptStart
                     providerLastError = e.message ?: "上游连接失败"

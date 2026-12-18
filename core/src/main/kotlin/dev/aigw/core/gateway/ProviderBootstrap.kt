@@ -4,7 +4,6 @@ import dev.aigw.core.provider.ProviderRegistry
 import dev.aigw.core.provider.agnes.AgnesProvider
 import dev.aigw.core.provider.codebuddy.CodeBuddyProvider
 import dev.aigw.core.provider.lingxi.LingxiProvider
-import dev.aigw.core.provider.lingxi.LingxiWebProvider
 import dev.aigw.core.provider.loomy.LoomyProvider
 import dev.aigw.core.provider.autoclaw.AutoClawProvider
 import dev.aigw.core.provider.qoder.QoderProvider
@@ -90,6 +89,4 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
     // 对话走「建会话 → 会话内 completions」，额度单位是智点。
     registry.register(LingxiProvider(nowMillis = { engine.now() }))
 
-    // WPS 灵犀网页端（aigc 平面，0 智点）：独立的便宜节点，与主节点共用同一份 wps_sid
-    registry.register(LingxiWebProvider(nowMillis = { engine.now() }))
 }

@@ -37,6 +37,7 @@ object ModelSnapshotStore {
         val cw: Long,
         val prefix: String,
         val region: String?,
+        val ch: String? = null,
     )
 
     private data class Envelope(val at: Long, val items: List<Item>)
@@ -71,6 +72,7 @@ object ModelSnapshotStore {
                         cw = it.model.contextWindow,
                         prefix = it.routePrefix,
                         region = it.region,
+                        ch = it.channel,
                     )
                 },
             )
@@ -93,6 +95,7 @@ object ModelSnapshotStore {
                     model = ProviderModel(id = item.id, name = item.name, contextWindow = item.cw),
                     routePrefix = item.prefix,
                     region = item.region,
+                    channel = item.ch,
                     cached = true,
                 )
             }

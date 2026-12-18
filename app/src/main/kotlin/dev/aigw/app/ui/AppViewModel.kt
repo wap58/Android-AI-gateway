@@ -786,7 +786,7 @@ class AppViewModel(
 
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                engine.probeModelLatency(routedModel.providerId, routedModel.model.id, routedModel.region)
+                engine.probeModelLatency(routedModel.providerId, routedModel.model.id, routedModel.region, routedModel.channel)
             }
             val updated = _state.value.modelTestLatencies.toMutableMap()
             updated[fullId] = if (result.latencyMs > 0) {
@@ -1495,7 +1495,8 @@ class AppViewModel(
         val account = engine.account(providerId, uid) ?: throw IllegalStateException("账号不存在")
         val name = nickname.trim()
         if (name.isEmpty()) throw IllegalStateException("名称不能为空")
-        engine.addAccount(providerId, uid, name, account.secret)
+        // 只改备注：不走 addAccount/upsert（那会清掉已停用状态）
+        if (!engine.pool.setNickname(providerId, uid, name)) throw IllegalStateException("账号不存在")
         "名称已更新"
     }
 
