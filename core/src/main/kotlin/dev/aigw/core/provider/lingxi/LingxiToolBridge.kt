@@ -172,8 +172,17 @@ internal object LingxiToolBridge {
     const val TOOL_CALL_BEGIN = "<|FunctionCallBegin|>"
     const val TOOL_CALL_END = "<|FunctionCallEnd|>"
     private val TOOL_CALL_BEGINS = listOf(TOOL_CALL_BEGIN, "<tool_call>", "<tool_calls>")
+    /**
+     * 结束标记的漂移方言。
+     *
+     * ★ 2026-12-18 实测（用户「识图之后一直乱码」）：GLM 会把结束标记写成
+     *   `</parameter></functionCall>`（Anthropic/XML 风格混写）。
+     *   只认 `<|FunctionCallEnd|>` 时桥一直等不到闭合 → 流结束把整块信封当正文吐出 → 用户看到乱码。
+     * 这里把常见漂移收全；payload 末尾残留的 XML 关闭标签由 [cleanPayload] 清掉。
+     */
     private val TOOL_CALL_ENDS = listOf(
         TOOL_CALL_END, "</tool_call>", "</tool_calls>", "<|tool_call_end|>", "</seed:tool_call>",
+        "</functionCall>", "</function_call>", "</functioncall>", "</invoke>", "</parameter></invoke>",
     )
 
     /** 所有信封标记（开始 + 结束）。 */
@@ -276,9 +285,35 @@ internal object LingxiToolBridge {
         return Parsed(texts.toString(), calls)
     }
 
+    /** 去掉 payload 末尾残留的 XML 关闭标签（如 `</parameter>`），只留 JSON。 */
+    private fun cleanPayload(payload: String): String {
+        var out = payload.trim()
+        while (true) {
+            if (out.endsWith(">")) {
+                val i = out.lastIndexOf('<')
+                if (i >= 0 && out.indexOf('>', i) == out.length - 1) {
+                    out = out.substring(0, i).trimEnd()
+                    continue
+                }
+            }
+            break
+        }
+        return out
+    }
+
     private fun parsePayload(payload: String, allowed: Set<String>, baseIndex: Int): List<JsonObject>? {
         if (payload.isEmpty()) return null
-        val element = runCatching { JsonParser.parseString(payload) }.getOrNull() ?: return null
+        val cleaned = cleanPayload(payload)
+        var element = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        if (element == null) {
+            // 兜底：取第一个 JSON 起始符到最后一个闭合符之间的子串
+            val start = cleaned.indexOfFirst { it == '[' || it == '{' }
+            val end = cleaned.indexOfLast { it == ']' || it == '}' }
+            if (start >= 0 && end > start) {
+                element = runCatching { JsonParser.parseString(cleaned.substring(start, end + 1)) }.getOrNull()
+            }
+        }
+        if (element == null) return null
         val list: List<JsonElement> = when {
             element.isJsonArray -> element.asJsonArray.toList()
             element.isJsonObject -> listOf(element)

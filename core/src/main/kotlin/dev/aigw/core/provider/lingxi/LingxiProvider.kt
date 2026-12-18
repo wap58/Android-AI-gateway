@@ -259,6 +259,10 @@ class LingxiProvider(
                 contextWindow = runCatching { o.get("max_context_tokens")?.asLong ?: 0L }.getOrDefault(0L),
                 extra = mapOf(
                     "desc" to o.str("desc"),
+                    // ★ 灵犀（桌面端 & 网页版）**不支持图像输入/输出**（2026-12-18 实测：
+                    //   带图轮之后模型把工具信封当正文吐 → 乱码）。这里明确标 false，
+                    //   模型页也不会误显示「识图」。
+                    "vision" to "false",
                     "multiplier" to o.str("multiplier"),
                     "tag" to o.str("tag"),
                     "reasoning" to runCatching { o.get("support_reasoning")?.asBoolean ?: false }
@@ -322,6 +326,7 @@ class LingxiProvider(
      */
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
+        LingxiPrompt.imageRejectReason(openAiBody)?.let { return FailedChatCall(400, it) }
         val streaming = LingxiPrompt.isStreaming(openAiBody)
         val model = LingxiPrompt.modelOf(openAiBody)
 
@@ -366,6 +371,7 @@ class LingxiProvider(
     /** 网页 aigc 平面（0 智点）的对话。 */
     private fun openChatWeb(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
+        LingxiPrompt.imageRejectReason(openAiBody)?.let { return FailedChatCall(400, it) }
         val streaming = LingxiPrompt.isStreaming(openAiBody)
         // ★ 网页版固定用默认模型：上游网页 aigc 平面不吃 model 参数（选谁都一样），
         //   对外只有 `lingxi-web/free` 一个模型名，这里不能把 "free" 发给上游。

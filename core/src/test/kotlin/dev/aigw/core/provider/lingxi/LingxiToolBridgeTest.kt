@@ -96,4 +96,41 @@ class LingxiToolBridgeTest {
         assertTrue(q.contains(LingxiToolBridge.TOOL_CALL_BEGIN))
         assertTrue(q.startsWith("问题"))
     }
+
+    @Test
+    fun `漂移结束标签 parameter+functionCall 也能解析出行内工具调用`() {
+        // 2026-12-18 实测：GLM 在网页版提示词桥里把结束标签写成 </parameter></functionCall>
+        val content = "<|FunctionCallBegin|>[{\"name\":\"memory_write\",\"parameters\":{\"tool_title\":\"x\"}}]</parameter></functionCall>"
+        val parsed = LingxiToolBridge.parseToolBlocks(content, setOf("memory_write"))
+        assertEquals(1, parsed.calls.size, "应解析出 1 个工具调用（实际 text=${parsed.text.take(80)}）")
+        assertEquals("memory_write", parsed.calls[0].getAsJsonObject("function").get("name").asString)
+        assertTrue(parsed.text.isBlank(), "解析成功时不该把信封漏进正文")
+    }
+
+    @Test
+    fun `payload 尾部残留 XML 关闭标签时仍能解析`() {
+        val content = "<|FunctionCallBegin|>[{\"name\":\"memory_write\",\"parameters\":{}}]</parameter><|FunctionCallEnd|>"
+        val parsed = LingxiToolBridge.parseToolBlocks(content, setOf("memory_write"))
+        assertEquals(1, parsed.calls.size)
+    }
+
+    @Test
+    fun `图片请求被拒绝（结构化 image_url）`() {
+        val body = """{"model":"lingxi/deepseek-v4.1-flash-1214","messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
+        val reason = LingxiPrompt.imageRejectReason(body)
+        assertTrue(reason != null && reason.contains("不支持图像"), "应拒绝：$reason")
+    }
+
+    @Test
+    fun `图片请求被拒绝（Minis 的图片占位文本）`() {
+        val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"text","text":"[Image attached at /var/minis/attachments/uploads/x.webp. This model cannot view images directly"}]}]}"""
+        val reason = LingxiPrompt.imageRejectReason(body)
+        assertTrue(reason != null, "图片占位文本也要拒绝")
+    }
+
+    @Test
+    fun `纯文字请求不被拒绝`() {
+        val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":"你好"}]}"""
+        assertEquals(null, LingxiPrompt.imageRejectReason(body))
+    }
 }

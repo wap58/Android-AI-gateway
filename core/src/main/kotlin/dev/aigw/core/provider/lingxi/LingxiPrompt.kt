@@ -240,6 +240,53 @@ internal object LingxiPrompt {
         JsonParser.parseString(openAiBody).asJsonObject.get("reasoning_effort")?.asString.orEmpty()
     }.getOrDefault("")
 
+    /**
+     * 图片/生图类请求的**硬拒绝**判定（2026-12-18 用户要求：灵犀不支持文生图、图生文、图生图，
+     * 直接写死拒绝 —— 实测带图轮之后模型会把工具信封当正文吐，全是乱码）。
+     *
+     * 两种形态都要拦：
+     * 1. 结构化图片 part（`image_url` / `image` / `input_image` / `file`）；
+     * 2. Minis 客户端把图片降级成的文本占位（`[attached image: ...]` / `[Image attached at ...]`）——
+     *    它已经在请求里了，模型看到"有图"就会尝试去 OCR/分析，进而触发乱码。
+     *
+     * @return 非空表示应拒绝（文案直接回给客户端）；null 表示可以正常对话。
+     */
+    fun imageRejectReason(openAiBody: String): String? {
+        val root = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return null
+        val msgs = root.get("messages")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        var sawImage = false
+        for (el in msgs) {
+            val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val content = m.get("content")
+            if (content != null && content.isJsonArray) {
+                for (part in content.asJsonArray) {
+                    val p = part.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val type = p.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().lowercase()
+                    if (type in IMAGE_PART_TYPES) {
+                        sawImage = true
+                        break
+                    }
+                    val text = p.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                    if (hasImageMarker(text)) {
+                        sawImage = true
+                        break
+                    }
+                }
+            } else if (content != null && content.isJsonPrimitive) {
+                if (hasImageMarker(content.asString)) sawImage = true
+            }
+            if (sawImage) break
+        }
+        if (!sawImage) return null
+        return "WPS 灵犀不支持图像输入/输出（文生图、图生文、图生图都没有），请去掉图片后重试"
+    }
+
+    private val IMAGE_PART_TYPES = setOf("image_url", "image", "input_image", "input_file", "file")
+
+    private fun hasImageMarker(text: String): Boolean =
+        text.contains("[attached image:", ignoreCase = true) ||
+            text.contains("[Image attached at", ignoreCase = true)
+
     /** 从 OpenAI 请求体里取模型名并剥掉网关前缀（`wps-lingxi/`、`lingxi-`）。 */
     fun modelOf(openAiBody: String): String {
         val raw = runCatching {
