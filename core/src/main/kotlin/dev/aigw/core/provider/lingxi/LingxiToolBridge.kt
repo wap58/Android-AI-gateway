@@ -285,6 +285,24 @@ internal object LingxiToolBridge {
         return Parsed(texts.toString(), calls)
     }
 
+    /**
+     * 把模型输出的工具名对齐到 [allowed] 里的真实名字。
+     *
+     * 精确命中直接返回；否则归一化后比较（去下划线/连字符/空格、小写）：
+     * `browseruse` → `browser_use`、`Shell-Execute` → `shell_execute`。
+     * 归一化后仍不匹配就返回 null（视为未知工具，不当 tool_call 发）。
+     */
+    private fun canonicalName(raw: String, allowed: Set<String>): String? {
+        if (allowed.isEmpty()) return raw
+        if (raw in allowed) return raw
+        val norm = normalizeToolName(raw)
+        if (norm.isEmpty()) return null
+        return allowed.firstOrNull { normalizeToolName(it) == norm }
+    }
+
+    private fun normalizeToolName(name: String): String =
+        name.trim().lowercase().filter { it.isLetterOrDigit() }
+
     /** 去掉 payload 末尾残留的 XML 关闭标签（如 `</parameter>`），只留 JSON。 */
     private fun cleanPayload(payload: String): String {
         var out = payload.trim()
@@ -324,10 +342,13 @@ internal object LingxiToolBridge {
         var i = 0
         for (entry in list) {
             val o = entry.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-            val name = o.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+            val rawName = o.get("name")?.takeIf { it.isJsonPrimitive }?.asString
                 ?: o.get("function")?.takeIf { it.isJsonObject }?.asJsonObject?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
                 ?: return null
-            if (allowed.isNotEmpty() && name !in allowed) return null
+            // ★ 2026-12-19：模型会把工具名拼错（实测 `browseruse` ← `browser_use`，少了下划线）。
+            //   旧实现严格 `in allowed` → 解析失败 → 整个信封当正文透传 → 用户看到那串「乱码」。
+            //   现在先精确匹配，再按归一化（去 _ / - / 空格、忽略大小写）找回真实工具名。
+            val name = canonicalName(rawName, allowed) ?: return null
             val params = o.get("parameters") ?: o.get("arguments")
                 ?: o.get("function")?.takeIf { it.isJsonObject }?.asJsonObject?.get("arguments")
             val argsJson = when {

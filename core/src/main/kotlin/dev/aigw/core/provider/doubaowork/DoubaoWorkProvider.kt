@@ -12,6 +12,9 @@ import dev.aigw.core.provider.Provider
 import dev.aigw.core.provider.ProviderAccount
 import dev.aigw.core.provider.ProviderCapability
 import dev.aigw.core.provider.ProviderModel
+import dev.aigw.core.provider.ACTION_CHECKIN
+import dev.aigw.core.provider.ProviderActionResult
+import dev.aigw.core.provider.ProviderHooks
 import dev.aigw.core.provider.ProviderModelCatalogView
 import dev.aigw.core.provider.StreamingChatCall
 import dev.aigw.core.provider.UpstreamError
@@ -37,24 +40,52 @@ import java.io.InputStream
  */
 class DoubaoWorkProvider(
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val hooks: ProviderHooks = ProviderHooks(),
 ) : Provider {
 
-    /** 日志钩子（构造后可设，ProviderBootstrap 传入 engine.hooks）。 */
-    var hooks: (String) -> Unit = {}
+    private fun log(text: String) = hooks.onLog(text)
 
     override val id: String = ID
     override val displayName: String = "豆包工作"
     override val authKind: AuthKind = AuthKind.NONE
 
     /**
-     * 只声明额度查询。
-     *
-     * ★ 不声明 CHECKIN：豆包工作的每日签到已锁官方桌面端安全校验（对照插件 gates.rs：
-     *   「daily_checkin_submit 已锁定…接口代签会消耗当日资格」），代签会白白耗掉当天资格。
+     * 额度查询 + 每日签到（签到通过宿主 WebView 打开官方活动页完成，
+     * 与任务中心原来的豆包签到是同一套 [DoubaoCheckin] 脚本）。
      */
     override val capabilities: Set<ProviderCapability> = setOf(
         ProviderCapability.CREDIT_REFRESH,
+        ProviderCapability.CHECKIN,
     )
+
+    override fun supportsAction(account: ProviderAccount, action: String): Boolean =
+        action == ACTION_CHECKIN
+
+    /**
+     * 每日签到：委托宿主 WebView 跑官方活动页脚本（[ProviderHooks.onWebViewClaim]；
+     * app 层按 providerId 分派到 PageTasks.doubaoCheckin，token 位传 cookie）。
+     */
+    override fun performAction(
+        account: ProviderAccount,
+        action: String,
+        payload: JsonObject,
+    ): ProviderActionResult {
+        if (action != ACTION_CHECKIN) return ProviderActionResult.unsupported(action)
+        val cred = credentialOf(account) ?: return ProviderActionResult.failure("凭证无法解析")
+        if (!cred.hasSession) return ProviderActionResult.failure("缺少豆包登录 Cookie（sessionid）")
+        val r = hooks.onWebViewClaim(ID, account.uid, cred.cookie)
+        return if (r.ok) {
+            ProviderActionResult(
+                ok = true,
+                message = r.message.ifEmpty { "签到成功" },
+                amount = r.points,
+                total = r.points,
+                kind = if (r.message.startsWith("签到成功")) "claimed" else "already",
+            )
+        } else {
+            ProviderActionResult.failure(r.message.ifEmpty { "豆包签到失败" })
+        }
+    }
 
     override fun hosts(): List<String> = listOf("doubao.com", "www.doubao.com", "mcs.doubao.com")
 
@@ -110,7 +141,7 @@ class DoubaoWorkProvider(
                 ?: data.get("web_id")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
         }.orEmpty()
         val device = webId.ifEmpty { syntheticDeviceId(account.uid) }
-        hooks("豆包工作 deviceId 补齐（${account.nickname}）：${if (webId.isNotEmpty()) "launch" else "本地合成"}")
+        log("豆包工作 deviceId 补齐（${account.nickname}）：${if (webId.isNotEmpty()) "launch" else "本地合成"}")
         deviceCache[account.uid] = device to device
         return device to device
     }
@@ -135,7 +166,10 @@ class DoubaoWorkProvider(
 
     override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
         if (account == null) {
-            return ProviderModelCatalogView(builtinModels(), fromFallback = true, error = "")
+            // ★ 没有账号**不出任何模型**（2026-12-19 用户指出：无账号却列出一堆
+            //   「缓存」的豆包模型，还标「失败：没有可用账号」，容易被当成能用）。
+            //   约定与 CodeBuddy / 小浣熊 / 灵犀一致：空目录 + 无 error。
+            return ProviderModelCatalogView(models = emptyList(), fromFallback = false, error = "")
         }
         val cred = credentialOf(account) ?: return ProviderModelCatalogView(builtinModels(), true, "凭证无法解析")
         val cached = catalogs[account.uid]
@@ -151,7 +185,7 @@ class DoubaoWorkProvider(
                 ProviderModelCatalogView(models, false, "")
             }
         } catch (e: Exception) {
-            hooks("豆包工作模型目录拉取失败：${e.message}")
+            log("豆包工作模型目录拉取失败：${e.message}")
             ProviderModelCatalogView(builtinModels(), true, "")
         }
     }

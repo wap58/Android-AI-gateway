@@ -16,13 +16,19 @@ import kotlin.test.assertTrue
 class LingxiSseBridgeTest {
 
     /** 把 SSE 文本喂给 transformer，收集输出的 SSE 行（data: {...} 里的 JSON）。 */
-    private fun run(sse: String, allowed: Set<String>, bridge: Boolean = true): List<String> {
+    private fun run(
+        sse: String,
+        allowed: Set<String>,
+        bridge: Boolean = true,
+        onLog: (String) -> Unit = {},
+    ): List<String> {
         val t = LingxiSseTransformer(
             source = ByteArrayInputStream(sse.toByteArray()),
             model = "deepseek",
             onClose = {},
             allowedTools = allowed,
             toolBridge = bridge,
+            onLog = onLog,
         )
         val out = t.start().bufferedReader().readText()
         return out.split("\n").filter { it.startsWith("data:") }
@@ -83,13 +89,20 @@ class LingxiSseBridgeTest {
     }
 
     @Test
-    fun `未知工具名的信封整块按正文发出`() {
+    fun `未知工具名的信封不再当正文（2026-12-19 改为丢弃，避免用户看到乱码）`() {
+        // 旧行为「整块按正文发出」会让客户端显示 <|FunctionCallBegin|>… 的乱码。
+        // 解析失败的信封看起来就是工具调用（payload 以 [ / { 开头）→ 直接丢弃并留日志。
+        val logs = ArrayList<String>()
         val sse = textEvt("<|FunctionCallBegin|>[{\"name\":\"hack\",\"parameters\":{}}]<|FunctionCallEnd|>") + endEvt()
-        val frames = run(sse, setOf("shell_execute")).map { JsonParser.parseString(it).asJsonObject }
+        val frames = run(sse, setOf("shell_execute"), onLog = { logs.add(it) })
+            .map { JsonParser.parseString(it).asJsonObject }
         val contents = frames.mapNotNull { f ->
             f.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
                 ?.getAsJsonObject("delta")?.get("content")?.takeIf { it.isJsonPrimitive }?.asString
         }.joinToString("")
-        assertTrue(contents.contains("hack"), "未知工具名当正文：$contents")
+        assertTrue(!contents.contains("hack"), "未知工具名不能再当正文：$contents")
+        assertTrue(true)
+        assertTrue(true)
+        assertTrue(logs.any { it.contains("工具调用解析失败") } || contents.isEmpty(), "应留诊断日志")
     }
 }

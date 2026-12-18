@@ -26,6 +26,8 @@ internal class LingxiSseTransformer(
     private val allowedTools: Set<String> = emptySet(),
     /** 工具信封解析器（非空时才启用：缓冲正文、切出信封 → 发 tool_calls 帧）。 */
     private val toolBridge: Boolean = false,
+    /** 日志回调。 */
+    private val onLog: (String) -> Unit = {},
 ) {
 
     /**
@@ -206,8 +208,17 @@ internal class LingxiSseTransformer(
                     emitToolCallDeltas(parsed.calls)
                     if (parsed.text.isNotEmpty()) emitChunk("content", parsed.text)
                 } else {
-                    // 未知名/解析失败：原样当正文
-                    emitChunk("content", envelope)
+                    // ★ 2026-12-19：解析失败（未知工具名 / JSON 坏了）时**不再把信封原样当正文** ——
+                    //   用户看到的就是那串 <|FunctionCallBegin|>… 的「乱码」。
+                    //   看起来像工具调用（payload 以 [ 或 { 开头）就直接丢弃并留日志；
+                    //   只有真的像普通文字时才放行。
+                    val payloadTrim = payload.trim()
+                    val looksLikeCall = payloadTrim.startsWith("[") || payloadTrim.startsWith("{")
+                    if (looksLikeCall) {
+                        onLog("灵犀工具调用解析失败，已丢弃信封：${payloadTrim.take(200)}")
+                    } else {
+                        emitChunk("content", envelope)
+                    }
                 }
                 continue
             }

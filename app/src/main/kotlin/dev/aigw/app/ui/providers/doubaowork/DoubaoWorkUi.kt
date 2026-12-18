@@ -9,6 +9,7 @@ import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,6 +50,10 @@ object DoubaoWorkUi : ProviderUi {
         )
     }
 
+    private const val LOGIN_URL = "https://www.doubao.com/chat/"
+    private const val COOKIE_HOST = "www.doubao.com"
+    private const val COOKIE_NAME = "sessionid"
+
     @Composable
     override fun LoginEntry(accounts: List<AccountStatus>, actions: ProviderUiActions) {
         var raw by remember { mutableStateOf("") }
@@ -57,9 +62,39 @@ object DoubaoWorkUi : ProviderUi {
         SectionCard {
             SectionLabel("登录豆包工作")
             Text(
+                text = "点下面的按钮，在弹出的页面里登录豆包（手机号/扫码）。登录完成后返回本页即可自动添加账号。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = {
+                    actions.onCookieLogin(
+                        id, LOGIN_URL, COOKIE_HOST, COOKIE_NAME, "", "", accounts.isNotEmpty(),
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (accounts.isEmpty()) "网页登录" else "重新获取当前账号")
+            }
+            if (accounts.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = {
+                        actions.onCookieLogin(
+                            id, LOGIN_URL, COOKIE_HOST, COOKIE_NAME, "", "", true,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("登录其他账号")
+                }
+            }
+        }
+
+        SectionCard {
+            SectionLabel("或者粘贴 Cookie")
+            Text(
                 text = "在 www.doubao.com 登录后，从浏览器 F12 里复制完整 Cookie（至少含 sessionid / sessionid_ss）。" +
-                    "也可粘贴 JSON（含 deviceId、webId）。\n" +
-                    "已经在「任务中心」登录过豆包的，Cookie 会自动同步过来，不用再粘一次。",
+                    "也可粘贴 JSON（含 deviceId、webId）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -129,9 +164,12 @@ object DoubaoWorkUi : ProviderUi {
                 ChoiceChip("刷新额度", false) {
                     actions.onRefreshCredits(id, status.uid)
                 }
+                ChoiceChip("签到", false) {
+                    actions.onAction(id, status.uid, "checkin", JsonObject())
+                }
             }
             Text(
-                text = "对话可用；每日签到已锁定官方桌面端安全校验，代签会消耗当日资格，请用官方客户端签到。",
+                text = "对话走官方网页接口；签到复用任务中心那套官方活动页脚本（打开页面自动完成）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

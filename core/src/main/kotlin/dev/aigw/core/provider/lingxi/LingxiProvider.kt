@@ -41,6 +41,8 @@ import java.util.Locale
  */
 class LingxiProvider(
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    /** 日志回调（解错工具信封等诊断）。 */
+    private val onLog: (String) -> Unit = {},
 ) : Provider, ChannelGroupSupport {
 
     override val id: String = ID
@@ -529,6 +531,7 @@ class LingxiProvider(
             onClose = { conn.disconnect() },
             allowedTools = allowedTools,
             toolBridge = toolBridge,
+            onLog = onLog,
         )
         val transformed = transformer.start()
         return if (streaming) {

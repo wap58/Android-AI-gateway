@@ -88,11 +88,11 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
 
     // WPS 灵犀（lingxi.kdocs.cn）：登录态就是一个 wps_sid cookie，
     // 对话走「建会话 → 会话内 completions」，额度单位是智点。
-    registry.register(LingxiProvider(nowMillis = { engine.now() }))
+    registry.register(LingxiProvider(nowMillis = { engine.now() }, onLog = engine.hooks.onLog))
 
     // 豆包工作（www.doubao.com 电脑版）：Cookie + deviceId，对话走 /chat/completion（SSE，提示词桥工具）
     registry.register(
-        DoubaoWorkProvider(nowMillis = { engine.now() }).also { it.hooks = engine.hooks.onLog },
+        DoubaoWorkProvider(nowMillis = { engine.now() }, hooks = engine.hooks),
     )
 
 }

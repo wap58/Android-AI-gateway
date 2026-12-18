@@ -465,11 +465,10 @@ class GatewayEngine(
      * 返回值：全部成功才为 true（有失败就让首页按钮保持可点，方便手动重试）。
      */
     private fun performAutoCheckin(): Boolean {
+        // 豆包签到账号 → doubaowork 账号池（老用户先同步再签到；之前这会漏掉）
+        runCatching { syncDoubaoWorkAccounts() }
         val groups = checkinGroups()
-        // 豆包不在 provider 体系里（不能反代对话），所以单独收集。
-        // 它没有账号时 legacy 分支照常工作；有账号时与非 provider 站点一同执行。
-        val doubaoList = runCatching { doubaoAccounts.all() }.getOrDefault(emptyList())
-        if (groups.isEmpty() && doubaoList.isEmpty()) {
+        if (groups.isEmpty()) {
             autoCheckinPrefs.setLastResult(false, "没有支持签到/任务的账号")
             return false
         }
@@ -488,19 +487,6 @@ class GatewayEngine(
             results.filter { !it.ok }.forEach {
                 failures.add("${it.nickname.ifEmpty { it.uid }}：${it.message}")
             }
-        }
-
-        // ── 豆包（非 provider）──────────────────────────────
-        // 每个账号串行跑（PageRunner 内部有锁，这里串行只是让进度更直观）。
-        // force=false：今天已签会直接跳过，不重复开页面。
-        for (entry in doubaoList) {
-            total++
-            val r = runCatching { doubaoCheckin(entry.uid) }.getOrElse { e ->
-                dev.aigw.core.provider.WebViewClaimResult(
-                    false, "豆包签到异常：" + (e.message ?: e.javaClass.simpleName),
-                )
-            }
-            if (r.ok) ok++ else failures.add("${entry.nickname.ifEmpty { entry.uid }}：${r.message}")
         }
 
         val failed = total - ok
@@ -578,8 +564,7 @@ class GatewayEngine(
      */
     fun allCheckinTargetsDone(): Boolean {
         val groups = checkinGroups()
-        val doubaoList = runCatching { doubaoAccounts.all() }.getOrDefault(emptyList())
-        if (groups.isEmpty() && doubaoList.isEmpty()) return true
+        if (groups.isEmpty()) return true
         val now = nowMillis()
         val today = dev.aigw.core.usage.AutoCheckinPrefs.dayKeyOf(now)
         for ((_, targets) in groups) {
@@ -591,12 +576,6 @@ class GatewayEngine(
                 scope = providerId,
             )
             if (!done) return false
-        }
-        // ★ 豆包也必须参与判定。
-        //   漏了这一步的话：豆包签完了，但判定只看 provider，会一直返回「没完成」，
-        //   调度器就每分钟把整批重跑一遍 —— 正是 11-25 那个 bug 的同款形态。
-        for (entry in doubaoList) {
-            if (doubaoCheckedDay[entry.uid] != today) return false
         }
         return true
     }

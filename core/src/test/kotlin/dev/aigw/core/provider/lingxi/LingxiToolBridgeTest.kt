@@ -153,4 +153,28 @@ class LingxiToolBridgeTest {
             {"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
         assertTrue(LingxiPrompt.imageRejectReason(body) != null, "本轮带图必须拒")
     }
+
+    @Test
+    fun `工具名被模型拼错（browseruse 少下划线）仍能对齐到允许名单`() {
+        // 2026-12-19 实测：模型输出 "name":"browseruse"（缺下划线），严格比对失败 →
+        // 整个信封被当正文透传（用户看到 <|FunctionCallBegin|>... 的「乱码」）。
+        val raw = """<|FunctionCallBegin|>[{"name":"browseruse","parameters":{"action":"execute_js"}}]<|FunctionCallEnd|>"""
+        val parsed = LingxiToolBridge.parseToolBlocks(raw, setOf("browser_use", "shell_execute"))
+        assertEquals(1, parsed.calls.size, "归一化后必须能解析出来")
+        assertEquals(
+            "browser_use",
+            parsed.calls[0].getAsJsonObject("function").get("name").asString,
+            "要映射回允许名单里的真实名字",
+        )
+        assertEquals("", parsed.text.trim(), "信封不应进正文")
+    }
+
+    @Test
+    fun `真正未知的工具名仍丢弃不当正文`() {
+        val raw = """<|FunctionCallBegin|>[{"name":"hack_tool","parameters":{}}]<|FunctionCallEnd|>"""
+        val parsed = LingxiToolBridge.parseToolBlocks(raw, setOf("shell_execute"))
+        assertEquals(0, parsed.calls.size)
+        // parseToolBlocks 层：解析失败会留下原文；SSE 层（LingxiSseBridgeTest）负责丢弃
+        assertTrue(parsed.text.contains("hack_tool"))
+    }
 }

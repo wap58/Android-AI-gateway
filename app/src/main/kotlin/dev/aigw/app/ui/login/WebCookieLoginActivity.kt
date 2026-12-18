@@ -43,8 +43,14 @@ class WebCookieLoginActivity : ComponentActivity() {
     /** 后台验证进行中：避免每轮轮询都新起一个验证线程。 */
     private var verifying = false
 
-    /** 跳转用的 URL（让 SSO 在 wps.cn 域种 cookie）。 */
-    private var ssOSeedUrl: String = "https://www.wps.cn/"
+    /**
+     * 跳转用的 URL（让 SSO 在 wps.cn 域种 cookie）。
+     *
+     * ★ 2026-12-19：默认改为空 —— 以前默认指向 wps.cn，豆包这类非 WPS 站点
+     *   登录成功后会被强行带去 wps.cn「同步登录态」，cookie 根本种不回来。
+     *   只有调用方（灵犀）显式传 EXTRA_SSO_URL 时才做这一步。
+     */
+    private var ssOSeedUrl: String = ""
 
     /** 验证登录态的接口地址；为空表示不验证。 */
     private var verifyUrl: String = ""
@@ -114,15 +120,18 @@ class WebCookieLoginActivity : ComponentActivity() {
                 // ★ 必须校验：没拿到会话 cookie 时点了「完成」，
                 //   手上只有 csrf / ks_local_token 这类登录页残留，
                 //   存进去就是一个用不了的账号。宁可拒绝并提示。
-                val (kdocs, wps) = collectByDomain()
-                val hasSession = kdocs.containsKey(targetCookie) || wps.containsKey(targetCookie)
-                if (!hasSession) {
+                // ★ 2026-12-19：用通用的 collectCookies()（按访问过的域名 + 逐级上卷收集），
+                //   不再用 WPS 专用的 collectByDomain（豆包这类站点两域都为空 →
+                //   点了「完成」永远说没登录）。
+                val all = collectCookies()
+                if (!hasTarget(all)) {
                     hintView.textSize = 11f
                     hintView.text = "还没检测到登录态（没有 $targetCookie）。\n" +
                         "请先在页面里完成登录，登录成功会自动添加。"
                 } else {
                     done = true
-                    finishWithBoth(toCookieHeader(kdocs), toCookieHeader(wps))
+                    // finishWith 内部会优先用 collectCookies 的全部结果，并附带 WPS 两域备用
+                    finishWith(toCookieHeader(all))
                 }
             }
         }
@@ -279,8 +288,8 @@ class WebCookieLoginActivity : ComponentActivity() {
                     return
                 }
 
-                // 阶段 2：登录成功，跳 wps.cn 触发 SSO（只做一次）
-                if (!ssOSeeded) {
+                // 阶段 2：只有调用方显式传了 SSO 地址（灵犀的 wps.cn）才跳过去种新会话
+                if (!ssOSeeded && ssOSeedUrl.isNotEmpty()) {
                     ssOSeeded = true
                     hintView.text = "正在同步登录态…"
                     webView.loadUrl(ssOSeedUrl)
@@ -375,6 +384,8 @@ class WebCookieLoginActivity : ComponentActivity() {
             return merged
         }
 
+        val isWps = cookieHost.trim().removePrefix(".").let { it.endsWith("kdocs.cn") || it.endsWith("wps.cn") }
+        if (!isWps) return emptyMap<String, String>() to emptyMap()
         val kdocsHosts = listOf(
             "lingxi.kdocs.cn", ".lingxi.kdocs.cn",
             "kdocs.cn", ".kdocs.cn",
@@ -405,14 +416,19 @@ class WebCookieLoginActivity : ComponentActivity() {
             rolled += parts.drop(i).joinToString(".")
         }
         val hosts = mutableListOf<String>()
-        // ★ wps.cn 必须排在前面。
-        //   实测：同一账号会在两个域上各留一个 wps_sid，代表不同的登录会话；
-        //   旧会话（kdocs 域残留）已失效，请求一律 401；最新的那份在 wps.cn 域。
-        //   与 UA、与会话类型都无关，纯粹是"哪个会话还活着"。
-        hosts += listOf("wps.cn", ".wps.cn", "account.wps.cn", "www.wps.cn")
+        // ★ 2026-12-19：WPS 专用域名只在目标站点属于 WPS 时才加。
+        //   以前无条件把它们排在前面：豆包登录时会先读到 wps.cn 上残留的同名
+        //   cookie，甚至把 wps_sid 当成本站登录态。
+        val isWps = base.endsWith("kdocs.cn") || base.endsWith("wps.cn")
+        if (isWps) {
+            // ★ wps.cn 必须排在前面。
+            //   实测：同一账号会在两个域上各留一个 wps_sid，代表不同的登录会话；
+            //   旧会话（kdocs 域残留）已失效，请求一律 401；最新的那份在 wps.cn 域。
+            hosts += listOf("wps.cn", ".wps.cn", "account.wps.cn", "www.wps.cn")
+        }
         hosts += listOf(base, ".$base")
         rolled.forEach { hosts += listOf(it, ".$it") }
-        hosts += listOf("account.kdocs.cn", ".kdocs.cn")
+        if (isWps) hosts += listOf("account.kdocs.cn", ".kdocs.cn")
         // ★ 实际访问过的域名（含其父域），覆盖登录跳转到的平级子域
         visitedHosts.forEach { h ->
             hosts += listOf(h, ".$h")

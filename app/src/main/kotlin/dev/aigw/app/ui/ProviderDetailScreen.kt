@@ -179,6 +179,15 @@ fun ProviderDetailScreen(
                     putExtra(WebCookieLoginActivity.EXTRA_CLEAR_FIRST, clearFirst)
                     putExtra(WebCookieLoginActivity.EXTRA_SSO_URL, ssoUrl)
                     putExtra(WebCookieLoginActivity.EXTRA_VERIFY_URL, verifyUrl)
+                    // 豆包登录必须手机 UA（桌面 UA 下登录 SDK 走客户端签名链路 → Network Error）。
+                    // 灵犀相反要桌面 UA（专业版才有模型）。
+                    if (id == dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID) {
+                        putExtra(
+                            WebCookieLoginActivity.EXTRA_USER_AGENT,
+                            "Mozilla/5.0 (Linux; Android 16; MEIZU 21 Pro) AppleWebKit/537.36 " +
+                                "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+                        )
+                    }
                 }
                 cookieLoginLauncher.launch(intent)
             },
