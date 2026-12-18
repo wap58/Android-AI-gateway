@@ -78,6 +78,7 @@ class GatewayHttpServer(
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/campaign" -> dbgCampaign(session)
                 // 临时：看连续签到与补签卡状态
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/streak" -> dbgStreak(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/autoclaw-ledger" -> dbgAutoClawLedger(session)
                 // 临时诊断：小浣熊新签到机制（阿里云验证码）的 prepare/claim 探测
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/dbg/raccoon-claim" -> dbgRaccoonClaim(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/credits" || uri == "/credits" || uri == "/v1/v1/credits" -> credits(session)
@@ -215,6 +216,49 @@ class GatewayHttpServer(
                     ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
                 out.addProperty(path, "HTTP $st ${txt.take(800)}")
             }
+        }.onFailure { out.addProperty("error", it.message ?: it.javaClass.simpleName) }
+        return json(200, out.toString())
+    }
+
+    /** 临时诊断：GET /v1/dbg/autoclaw-ledger?uid=xxx —— 看澳龙今天/近期的积分收入流水（活动福利到底还发不发）。 */
+    private fun dbgAutoClawLedger(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!authorized(session)) return unauthorized(session)
+        val uid = session.parms["uid"].orEmpty()
+        val acc = engine.account("autoclaw", uid) ?: return json(404, "{\"error\":\"no account\"}")
+        val out = com.google.gson.JsonObject()
+        runCatching {
+            val cred = com.google.gson.JsonParser.parseString(acc.secret).asJsonObject
+            val token = dev.aigw.core.provider.autoclaw.AutoClawConstants.stripBearer(cred.get("accessToken")?.asString.orEmpty())
+            val ts = (System.currentTimeMillis() / 1000).toString()
+            val headers = linkedMapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "*/*",
+                "X-Version" to "1.18.5",
+                "X-Tm" to "win",
+                "X-Product" to "autoclaw",
+                "X-Client-Type" to "pc",
+                "X-Harness-Type" to "zcode",
+                "X-Channel" to "official",
+                "X-Auth-Appid" to dev.aigw.core.provider.autoclaw.AutoClawConstants.APP_ID,
+                "X-Auth-TimeStamp" to ts,
+                "X-Auth-Sign" to dev.aigw.core.provider.autoclaw.AutoClawConstants.sign(ts.toLong()),
+                "X-Trace-Id" to java.util.UUID.randomUUID().toString(),
+                "X-Lang" to "zh-CN",
+                "authorization" to "Bearer $token",
+            )
+            val url = dev.aigw.core.provider.autoclaw.AutoClawConstants.CN_USER_API +
+                dev.aigw.core.provider.autoclaw.AutoClawConstants.PATH_LEDGERS_STD
+            val c = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12000
+                readTimeout = 20000
+                for ((k, v) in headers) setRequestProperty(k, v)
+            }
+            val st = c.responseCode
+            val txt = (if (st in 200..299) c.inputStream else c.errorStream)
+                ?.readBytes()?.toString(Charsets.UTF_8).orEmpty()
+            out.addProperty("status", st)
+            out.addProperty("body", txt.take(4000))
         }.onFailure { out.addProperty("error", it.message ?: it.javaClass.simpleName) }
         return json(200, out.toString())
     }
