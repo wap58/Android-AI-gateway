@@ -28,11 +28,19 @@ internal class LingxiSseTransformer(
     private val toolBridge: Boolean = false,
 ) {
 
-    /** 已缓冲、尚未发出的正文（工具桥开着时暂存，用于识别跨 chunk 的信封）。 */
-    private val pendingText = StringBuilder()
+    /**
+     * 工具桥状态。
+     *
+     * ★ 2026-12-18 修：上一版「看到开始标记就 flushBridge()」是错的 ——
+     * 那时结束标记还没到，parseToolBlocks 把「未闭合」当纯文本原样吐出，
+     * 于是模型明明按协议吐了 `<|FunctionCallBegin|>…<|FunctionCallEnd|>`，客户端仍看到乱码正文。
+     * 现在改成真正的状态机：inCall 期间一律缓存不吐，直到见到结束标记才解析。
+     */
+    private val bridgeBuf = StringBuilder()
+    private var bridgeInCall = false
+    private var bridgeOpenMarker = ""
     /** 当前轮是否已经发过 tool_calls（决定 finish_reason）。 */
     private var sawToolCall = false
-
 
     private val pipeOut = PipedOutputStream()
     private val pipeIn = PipedInputStream(pipeOut, 64 * 1024)
@@ -109,18 +117,14 @@ internal class LingxiSseTransformer(
             "text" -> {
                 val chunkText = textOf(data)
                 if (chunkText.isEmpty()) return
-                if (!toolBridge) {
-                    emitChunk("content", chunkText)
-                } else {
-                    // 工具桥：只扣住「可能是信封开头/结尾」的尾巴，其余立刻当正文发出，
-                    // 保持流式体验（不能整段缓冲到 text_end，那样用户要等整轮才见字）。
-                    pendingText.append(chunkText)
-                    emitBridgeReady()
-                    if (pendingText.length > MAX_BRIDGE_BUFFER) flushBridge()
+                if (!toolBridge) emitChunk("content", chunkText)
+                else {
+                    bridgeBuf.append(chunkText)
+                    bridgeStep(final = false)
                 }
             }
             "text_end", "end" -> {
-                if (toolBridge) flushBridge()
+                if (toolBridge) bridgeStep(final = true)
                 emitFinish(sawToolCall)
             }
             // 其他事件（心跳、元信息）忽略即可
@@ -144,42 +148,108 @@ internal class LingxiSseTransformer(
     }
 
     /**
-     * 增量放行：把缓冲里「确定不是信封的一部分」的正文立刻发出。
-     *
-     * 规则：
-     * - 缓冲里出现完整的开始/结束标记 → 先按完整解析走一遍（flushBridge）
-     * - 否则检查缓冲末尾有多长的后缀是某个标记的前缀（如 `<|Function`）→ 那一段扣住等下一块
-     *   其余全部当正文发出。
+     * 工具桥状态机的一步：
+     * - 不在信封内：找最早出现的开始标记；其前正文先发；找不到就把「疑似标记前缀的尾巴」扣住，其余发掉。
+     * - 在信封内：等结束标记；见到就把 payload 解析成 tool_calls（解析不了 / 未知工具名 →
+     *   整块按正文原样发出，不丢字）；没见到就继续缓存（直到缓冲超上限才原样放行）。
      */
-    private fun emitBridgeReady() {
-        if (pendingText.isEmpty()) return
-        val text = pendingText.toString()
-        if (hasCompleteMarker(text)) {
-            flushBridge()
+    private fun bridgeStep(final: Boolean) {
+        while (true) {
+            if (!bridgeInCall) {
+                var at = -1
+                var marker = ""
+                for (m in LingxiToolBridge.beginMarkers()) {
+                    val i = bridgeBuf.indexOf(m)
+                    if (i >= 0 && (at < 0 || i < at || (i == at && m.length > marker.length))) {
+                        at = i; marker = m
+                    }
+                }
+                if (at >= 0) {
+                    if (at > 0) {
+                        emitChunk("content", bridgeBuf.substring(0, at))
+                        bridgeBuf.delete(0, at)
+                    }
+                    bridgeBuf.delete(0, marker.length)
+                    bridgeInCall = true
+                    bridgeOpenMarker = marker
+                    continue
+                }
+                if (final) {
+                    emitBridgeRemainder()
+                    return
+                }
+                val hold = partialSuffixLen(bridgeBuf, LingxiToolBridge.beginMarkers())
+                val cut = bridgeBuf.length - hold
+                if (cut > 0) {
+                    emitChunk("content", bridgeBuf.substring(0, cut))
+                    bridgeBuf.delete(0, cut)
+                }
+                return
+            }
+            // inCall：等结束标记
+            var endAt = -1
+            var endMarker = ""
+            for (m in LingxiToolBridge.endMarkers()) {
+                val i = bridgeBuf.indexOf(m)
+                if (i >= 0 && (endAt < 0 || i < endAt)) {
+                    endAt = i; endMarker = m
+                }
+            }
+            if (endAt >= 0) {
+                val payload = bridgeBuf.substring(0, endAt)
+                bridgeBuf.delete(0, endAt + endMarker.length)
+                val envelope = bridgeOpenMarker + payload + endMarker
+                bridgeInCall = false
+                bridgeOpenMarker = ""
+                val parsed = LingxiToolBridge.parseToolBlocks(envelope, allowedTools)
+                if (parsed.calls.isNotEmpty()) {
+                    emitToolCallDeltas(parsed.calls)
+                    if (parsed.text.isNotEmpty()) emitChunk("content", parsed.text)
+                } else {
+                    // 未知名/解析失败：原样当正文
+                    emitChunk("content", envelope)
+                }
+                continue
+            }
+            if (final) {
+                // 流结束信封仍未闭合：把「开始标记 + 已收内容」按正文原样发出（不丢字）
+                emitBridgeRemainder()
+                return
+            }
+            if (bridgeBuf.length > MAX_BRIDGE_BUFFER) {
+                // 缓冲超上限：整块按正文放行，避免 OOM / 长回复被无限扣住
+                emitChunk("content", bridgeOpenMarker + bridgeBuf.toString())
+                bridgeBuf.setLength(0)
+                bridgeInCall = false
+                bridgeOpenMarker = ""
+            }
             return
         }
-        val hold = partialMarkerSuffixLen(text)
-        val cut = text.length - hold
-        if (cut <= 0) return
-        val ready = text.substring(0, cut)
-        pendingText.delete(0, cut)
-        if (ready.isNotEmpty()) emitChunk("content", ready)
     }
 
-    private fun hasCompleteMarker(text: String): Boolean {
-        for (m in LingxiToolBridge.markers()) {
-            if (text.contains(m)) return true
+    /** 把残留缓冲按正文发出（final 时用）。 */
+    private fun emitBridgeRemainder() {
+        if (bridgeInCall) {
+            val text = bridgeOpenMarker + bridgeBuf.toString()
+            bridgeBuf.setLength(0)
+            bridgeInCall = false
+            bridgeOpenMarker = ""
+            emitChunk("content", text)
+            return
         }
-        return false
+        if (bridgeBuf.isEmpty()) return
+        val text = bridgeBuf.toString()
+        bridgeBuf.setLength(0)
+        emitChunk("content", text)
     }
 
-    /** 缓冲末尾「疑似标记前半截」的长度。 */
-    private fun partialMarkerSuffixLen(text: String): Int {
+    /** 缓冲末尾「疑似某个标记前半截」的长度（要扣住等下一块，不能提前当正文发）。 */
+    private fun partialSuffixLen(buf: StringBuilder, markers: List<String>): Int {
         var best = 0
-        for (m in LingxiToolBridge.markers()) {
-            val max = minOf(m.length - 1, text.length)
+        for (m in markers) {
+            val max = minOf(m.length - 1, buf.length)
             for (len in max downTo 1) {
-                if (text.regionMatches(text.length - len, m, 0, len)) {
+                if (buf.regionMatches(buf.length - len, m, 0, len)) {
                     if (len > best) best = len
                     break
                 }
@@ -188,36 +258,25 @@ internal class LingxiSseTransformer(
         return best
     }
 
-    /**
-     * 把缓冲的正文按工具信封切开：信封 → tool_calls 帧，其余 → content 帧。
-     * 信封未闭合（被截断）时按纯文本原样发出，不丢字。
-     */
-    private fun flushBridge() {
-        if (pendingText.isEmpty()) return
-        val raw = pendingText.toString()
-        pendingText.setLength(0)
-        val parsed = LingxiToolBridge.parseToolBlocks(raw, allowedTools)
-        if (parsed.text.isNotEmpty()) emitChunk("content", parsed.text)
-        if (parsed.calls.isNotEmpty()) {
-            sawToolCall = true
-            for (call in parsed.calls) {
-                val delta = com.google.gson.JsonObject().apply {
-                    add(
-                        "tool_calls",
-                        com.google.gson.JsonArray().apply {
-                            add(
-                                com.google.gson.JsonObject().apply {
-                                    addProperty("index", 0)
-                                    addProperty("id", call.get("id")?.asString ?: "call_lingxi")
-                                    addProperty("type", "function")
-                                    add("function", call.getAsJsonObject("function"))
-                                },
-                            )
-                        },
-                    )
-                }
-                emitDelta(delta, finish = null)
+    private fun emitToolCallDeltas(calls: List<com.google.gson.JsonObject>) {
+        sawToolCall = true
+        calls.forEachIndexed { idx, call ->
+            val delta = com.google.gson.JsonObject().apply {
+                add(
+                    "tool_calls",
+                    com.google.gson.JsonArray().apply {
+                        add(
+                            com.google.gson.JsonObject().apply {
+                                addProperty("index", idx)
+                                addProperty("id", call.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: "call_lingxi_$idx")
+                                addProperty("type", "function")
+                                add("function", call.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: com.google.gson.JsonObject())
+                            },
+                        )
+                    },
+                )
             }
+            emitDelta(delta, finish = null)
         }
     }
 

@@ -170,8 +170,14 @@ internal object LingxiToolBridge {
         TOOL_CALL_END, "</tool_call>", "</tool_calls>", "<|tool_call_end|>", "</seed:tool_call>",
     )
 
-    /** 所有信封标记（开始 + 结束），供流式「是否扣住尾巴」判断。 */
+    /** 所有信封标记（开始 + 结束）。 */
     fun markers(): List<String> = TOOL_CALL_BEGINS + TOOL_CALL_ENDS
+
+    /** 开始标记（`<|FunctionCallBegin|>` / `<tool_call>` / `<tool_calls>`）。 */
+    fun beginMarkers(): List<String> = TOOL_CALL_BEGINS
+
+    /** 结束标记（`<|FunctionCallEnd|>` / `</tool_call>` …）。 */
+    fun endMarkers(): List<String> = TOOL_CALL_ENDS
 
     /**
      * 把 tools 写进 question 末尾（网页 aigc 平面只有一个 question 字符串）。
