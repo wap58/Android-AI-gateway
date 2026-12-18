@@ -246,14 +246,22 @@ class LingxiProvider(
 
     override fun listChannelModels(account: ProviderAccount?, channel: String): ProviderModelCatalogView {
         if (channel != CHANNEL_WEB) return listModels(account)
-        val view = listModels(account)
-        if (view.models.isEmpty()) return view
-        // 网页版与主分组同目录（同一份 plans），只是每条模型的说明被标成网页版；
-        // 不重拉上游：直接复用主分组的缓存结果。
-        return view.copy(models = view.models.map { m ->
-            m.copy(extra = m.extra + ("desc" to "网页版 · " + m.extra["desc"].orEmpty()))
-        })
+        // ★ 网页版不跟官方模型目录走：上游网页 aigc 平面**选谁都一样**（模型参数不生效），
+        //   列 14 个模型只会让用户以为可以选。固定给一个名为 `free` 的模型。
+        //   不要求账号先拉过目录：这个模型是静态的。
+        return ProviderModelCatalogView(
+            models = listOf(WEB_MODEL),
+            fromFallback = false,
+            error = "",
+        )
     }
+
+    /** 网页版（0 智点）分组唯一对外模型：`lingxi-web/free`。 */
+    private val WEB_MODEL = ProviderModel(
+        id = CHANNEL_WEB_MODEL_ID,
+        name = CHANNEL_WEB_MODEL_ID,
+        extra = mapOf("desc" to "网页版 · 固定模型（上游选谁都一样）"),
+    )
 
     override fun openChatInChannel(account: ProviderAccount, openAiBody: String, channel: String): ChatCall {
         if (channel == CHANNEL_WEB) return openChatWeb(account, openAiBody)
@@ -310,7 +318,9 @@ class LingxiProvider(
     private fun openChatWeb(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
         val streaming = LingxiPrompt.isStreaming(openAiBody)
-        val model = LingxiPrompt.modelOf(openAiBody)
+        // ★ 网页版固定用默认模型：上游网页 aigc 平面不吃 model 参数（选谁都一样），
+        //   对外只有 `lingxi-web/free` 一个模型名，这里不能把 "free" 发给上游。
+        val model = LingxiConstants.DEFAULT_MODEL
 
         val question = runCatching {
             val msgs = JsonParser.parseString(openAiBody).asJsonObject.getAsJsonArray("messages")
@@ -755,6 +765,9 @@ class LingxiProvider(
 
         /** 网页 aigc（0 智点）分组的频道 id；模型页显示为「网页版」。 */
         const val CHANNEL_WEB = "web"
+
+        /** 网页版分组对外的唯一模型名：`lingxi-web/free`。 */
+        const val CHANNEL_WEB_MODEL_ID = "free"
 
         const val CHECKIN_ACTION = "checkin"
 
