@@ -175,4 +175,24 @@ class DoubaoWorkProtocolTest {
         assertEquals("", cm.get("local_conversation_id").asString)
         assertEquals(false, p.getAsJsonObject("option").get("need_create_conversation").asBoolean)
     }
+
+    @Test
+    fun `随机 marker 信封能被解析（arguments 为对象）`() {
+        val marker = DoubaoWorkProtocol.newToolMarker()
+        val raw = """{"$marker":[{"name":"shell_execute","arguments":{"command":"date"}}]}"""
+        val parsed = DoubaoWorkProtocol.parseToolEnvelope(raw, setOf("shell_execute"), marker)
+        assertEquals(1, parsed.calls.size())
+        val call = parsed.calls[0].asJsonObject.getAsJsonObject("function")
+        assertEquals("shell_execute", call.get("name").asString)
+        assertEquals("{\"command\":\"date\"}", call.get("arguments").asString)
+    }
+
+    @Test
+    fun `工具指令用 marker 当 key 且不出现 type tool_calls 固定信封`() {
+        val marker = DoubaoWorkProtocol.newToolMarker()
+        val tools = com.google.gson.JsonParser.parseString("""[{"type":"function","function":{"name":"shell_execute","description":"Run","parameters":{"type":"object"}}}]""").asJsonArray
+        val text = DoubaoWorkProtocol.toolInstructions(tools, "auto", marker)
+        assertTrue(text.contains(marker), "指令里必须出现 marker：$text")
+        assertTrue(!text.contains("\"type\":\"tool_calls\""), "不能再出现固定信封：$text")
+    }
 }

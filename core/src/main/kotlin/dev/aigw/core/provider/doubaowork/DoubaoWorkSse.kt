@@ -30,6 +30,8 @@ internal class DoubaoWorkSseTransformer(
     private val model: String,
     private val allowedNames: Set<String> = emptySet(),
     private val toolBridge: Boolean = false,
+    /** 每轮随机的工具信封 key（见 DoubaoWorkProtocol.newToolMarker）。 */
+    private val toolMarker: String = "",
     private val onClose: () -> Unit = {},
 ) {
 
@@ -73,7 +75,7 @@ internal class DoubaoWorkSseTransformer(
             addProperty("content", content)
             if (collectedReasoning.isNotEmpty()) addProperty("reasoning_content", collectedReasoning.toString())
             if (sawToolCall) {
-                val parsed = DoubaoWorkProtocol.parseToolEnvelope(buffered.toString(), allowedNames)
+                val parsed = DoubaoWorkProtocol.parseToolEnvelope(buffered.toString(), allowedNames, toolMarker)
                 if (parsed.calls.size() > 0) add("tool_calls", parsed.calls)
             }
         }
@@ -261,7 +263,7 @@ internal class DoubaoWorkSseTransformer(
         }
         if (toolBridge) {
             val raw = buffered.toString()
-            val parsed = DoubaoWorkProtocol.parseToolEnvelope(raw, allowedNames)
+            val parsed = DoubaoWorkProtocol.parseToolEnvelope(raw, allowedNames, toolMarker)
             if (parsed.calls.size() > 0) {
                 sawToolCall = true
                 val arr = JsonArray()

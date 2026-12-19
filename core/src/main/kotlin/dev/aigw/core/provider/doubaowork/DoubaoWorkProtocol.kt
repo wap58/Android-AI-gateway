@@ -130,10 +130,22 @@ internal object DoubaoWorkProtocol {
     // ------------------------------------------------------------------ 工具桥协议
 
     /**
-     * 工具协议段（写给模型的文本规则）。
-     * 对照 doubaowork2api `tool_bridge.render_tool_instructions`：模型只回一个 JSON 信封。
+     * 每轮随机工具标记（对照 doubao-work-gateway `tool-calling.mjs` 的 `magpie_calls_<uuid>`）。
+     *
+     * ★ 2026-12-19 实测教训：固定用 `{"type":"tool_calls"}` 当信封时，豆包 `person-*`
+     *   （agent_mode=1）模型会把 `shell_execute` 当成**豆包自带工具**去调，豆包服务端回
+     *   「Function(shell_execute) not found」并写进上下文 → 之后每轮都在复述这句报错。
+     *   换成随机 marker 后模型只认这个 key，不再走豆包自己的工具通道。
      */
-    fun toolInstructions(tools: JsonArray, toolChoice: String): String {
+    fun newToolMarker(): String =
+        "db_tools_" + java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+
+    /**
+     * 工具协议段（写给模型的文本规则）。
+     * 对照 doubao-work-gateway `tool-calling.mjs` / Agent2Providers `tool_bridge.rs`：
+     * 用随机 marker 当 key，模型只回一个 JSON 对象。
+     */
+    fun toolInstructions(tools: JsonArray, toolChoice: String, marker: String = ""): String {
         val normalized = JsonArray()
         val names = ArrayList<String>()
         for (el in tools) {
@@ -159,22 +171,24 @@ internal object DoubaoWorkProtocol {
                 "Tool choice is none for this turn. Do not call any tool and do not emit a tool-call envelope; answer with ordinary text."
         }
         val mode = when {
-            choice == "required" -> "You must call at least one of the declared tools in this turn."
+            choice == "required" -> "A tool call is required in this turn."
             choice.startsWith("function") || choice.startsWith("{\"name") -> "Call the selected function declared below."
-            else -> "Call a tool only when it is actually needed."
+            else -> "You may answer in ordinary text when no tool is needed."
         }
+        val key = marker.ifEmpty { "tool_calls" }
+        val example = "{\"$key\":[{\"name\":\"${names.first()}\",\"arguments\":{}}]}"
+        // 措辞照 doubao-work-gateway 的 tool-calling.mjs（其真实账号 + 同一模型验证过）
         return listOf(
-            "TOOL CALLING PROTOCOL",
-            "The tools below are the only tools you may call. Tool execution is performed by the caller; never claim that a tool has already run.",
+            "You are replying to a client that executes its own function tools.",
+            "Follow the system and developer instructions in this conversation.",
+            "Request a tool by returning only a JSON object in this shape. Put the actual argument object in arguments.",
+            example,
+            "Use an allowed function name and follow its parameter schema. Return the object without markdown fences or surrounding text.",
+            "The client will execute requested tools and provide results in a subsequent message. Use those results to continue the conversation.",
             mode,
-            "Parallel tool calls are allowed, with at most 16 calls in one response.",
-            "To call tools, return exactly one JSON object and no Markdown fence, commentary, or text outside it. Use this exact shape:",
-            "{\"type\":\"tool_calls\",\"tool_calls\":[{\"name\":\"<declared function name>\",\"arguments\":\"<JSON object string>\"}],\"content\":null}",
-            "Each arguments value must be a JSON-encoded object string, not a JSON object. If there is no call, return ordinary text and do not emit the envelope. Never invent a tool name or call a tool not listed below.",
-            "This rule is absolute: never invent a tool name.",
-            "Declared functions:",
-            normalized.toString(),
-        ).joinToString("\n")
+            "You may request multiple independent calls in the array (at most 16).",
+            "Tool definitions and conversation:",
+        ).joinToString("\n") + "\n" + "{\"tools\":" + normalized.toString() + "}"
     }
 
     /** 解析模型回复里的工具信封：返回 (可见正文, tool_calls 数组)。 */
@@ -192,8 +206,12 @@ internal object DoubaoWorkProtocol {
      * 现在：类型按归一化（去 `_`/`-`/大小写）认 toolcalls / tool_call / 缺省但带数组；
      * 工具名先精确、再归一化映射回允许名单；重复的调用去重；正文里混着的信封也能切出来。
      */
-    fun parseToolEnvelope(raw: String, allowedNames: Set<String>): ToolParse {
+    fun parseToolEnvelope(raw: String, allowedNames: Set<String>, marker: String = ""): ToolParse {
         val trimmed = raw.trim()
+        // ★ 2026-12-19：随机 marker 信封（`{"db_tools_xxx":[{"name":..,"arguments":{..}}]}`）
+        if (marker.isNotEmpty()) {
+            parseMarkerEnvelope(trimmed, allowedNames, marker)?.let { return it }
+        }
         // 容忍 ```json ``` 围栏
         val unfenced = if (trimmed.startsWith("```")) {
             trimmed.removePrefix("```json").removePrefix("```").trimEnd('`').trim()
@@ -255,6 +273,54 @@ internal object DoubaoWorkProtocol {
         val n = normKey(rawName)
         if (n.isEmpty()) return null
         return allowed.firstOrNull { normKey(it) == n }
+    }
+
+    /** 随机 marker 信封：`{"<marker>":[{"name":"..","arguments":{..}}]}`（arguments 可以是对象）。 */
+    private fun parseMarkerEnvelope(raw: String, allowedNames: Set<String>, marker: String): ToolParse? {
+        val text = if (raw.startsWith("```")) {
+            raw.removePrefix("```json").removePrefix("```").trimEnd('`').trim()
+        } else raw
+        val candidates = ArrayList<String>()
+        candidates.add(text)
+        val i = text.indexOf('{')
+        if (i >= 0) {
+            val j = matchingBrace(text, i)
+            if (j > i) candidates.add(text.substring(i, j + 1))
+        }
+        for (c in candidates) {
+            val o = runCatching { JsonParser.parseString(c).asJsonObject }.getOrNull() ?: continue
+            val list = o.get(marker)?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
+            val calls = JsonArray()
+            val seen = java.util.HashSet<String>()
+            var n = 0
+            for (el in list) {
+                val co = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val rawName = co.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                if (rawName.isEmpty()) continue
+                val name = if (allowedNames.isEmpty()) rawName else matchAllowed(rawName, allowedNames) ?: continue
+                val args = co.get("arguments") ?: co.get("parameters")
+                val argStr = when {
+                    args == null || args.isJsonNull -> "{}"
+                    args.isJsonPrimitive -> runCatching { args.asString }.getOrDefault("{}")
+                    else -> args.toString()
+                }
+                if (!seen.add(name + "\u0000" + argStr)) continue
+                calls.add(JsonObject().apply {
+                    addProperty("id", "call_db_${n}_${System.nanoTime() % 100000}")
+                    addProperty("type", "function")
+                    add("function", JsonObject().apply {
+                        addProperty("name", name)
+                        addProperty("arguments", argStr)
+                    })
+                })
+                n++
+            }
+            if (calls.size() > 0) {
+                val outside = text.replace(c, "").trim()
+                return ToolParse(outside, calls)
+            }
+        }
+        return null
     }
 
     private fun parseEnvelopeObject(jsonText: String, allowedNames: Set<String>): ToolParse? {

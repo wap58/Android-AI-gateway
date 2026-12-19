@@ -573,7 +573,11 @@ class DoubaoWorkProvider(
                     ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
             }.toSet()
         } ?: emptySet()
-        val toolInstr = if (toolsArr != null) DoubaoWorkProtocol.toolInstructions(toolsArr, toolChoice) else ""
+        // ★ 2026-12-19：每轮随机 marker（对照 doubao-work-gateway）：固定 {"type":"tool_calls"} 会被
+        //   agent_mode=1 的豆包模型当成自家工具协议 → 去调 shell_execute → 服务端回
+        //   「Function(shell_execute) not found」并写进上下文，之后每轮复述该报错。
+        val toolMarker = if (toolsArr != null) DoubaoWorkProtocol.newToolMarker() else ""
+        val toolInstr = if (toolsArr != null) DoubaoWorkProtocol.toolInstructions(toolsArr, toolChoice, toolMarker) else ""
 
         val effort = DoubaoWorkConstants.reasoningEffortOf(
             req.get("reasoning_effort")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
@@ -658,6 +662,7 @@ class DoubaoWorkProvider(
             model = modelId,
             allowedNames = allowedNames,
             toolBridge = toolsArr != null,
+            toolMarker = toolMarker,
             onClose = { conn.disconnect() },
         )
         // ★ 流跑完（upstream 回了 ack_client_meta 的 conversation_id）就把会话记下来：
