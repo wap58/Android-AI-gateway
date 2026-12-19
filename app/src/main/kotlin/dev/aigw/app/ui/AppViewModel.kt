@@ -2312,7 +2312,12 @@ class AppViewModel(
         val name = installedVersionName()
         if (name.isEmpty()) return name
         if (name.contains("-ci", ignoreCase = true)) return name
-        return if (dev.aigw.app.BuildChannel.isCi(app)) "$name-ci" else name
+        if (!dev.aigw.app.BuildChannel.isCi(app)) return name
+        // ★ 2026-12-19 修「一直提示有新版本」：CI 包的 versionName 是 1.2.2（命名规则不改），
+        //   以前只补 "-ci" → 与远端 `1.2.2-ci.33` 比时同为预发布、比完整序列 33 > 0，
+        //   于是永远判成有新版本。现在把**构建时注入的 CI 号**拼回去：本地 = 1.2.2-ci.33。
+        val n = dev.aigw.app.BuildChannel.ciNumber(app)
+        return if (n > 0) "$name-ci.$n" else "$name-ci"
     }
 
     private fun currentEpochDay(): Long = java.time.LocalDate.now().toEpochDay()

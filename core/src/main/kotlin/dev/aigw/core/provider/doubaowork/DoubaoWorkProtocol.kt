@@ -180,26 +180,110 @@ internal object DoubaoWorkProtocol {
     /** 解析模型回复里的工具信封：返回 (可见正文, tool_calls 数组)。 */
     data class ToolParse(val text: String, val calls: JsonArray)
 
+    /**
+     * 解析模型回复里的工具信封。
+     *
+     * ★ 2026-12-19 实测（另一台手机的豆包工作 DeepSeek V4.1 Flash）：
+     * 模型回的是 `{"type":"toolcalls","toolcalls":[{"name":"shellexecute",...}]}` ——
+     * **下划线被吃掉**（type/tool_calls、名 shell_execute 都少 `_`），旧实现严格
+     * `type == "tool_calls"` + `name in allowedNames` → 解析失败 → 整段信封当正文
+     * 回给客户端（屏幕上那串乱码），再被当历史喂回模型 → 它重复吐 3 遍。
+     *
+     * 现在：类型按归一化（去 `_`/`-`/大小写）认 toolcalls / tool_call / 缺省但带数组；
+     * 工具名先精确、再归一化映射回允许名单；重复的调用去重；正文里混着的信封也能切出来。
+     */
     fun parseToolEnvelope(raw: String, allowedNames: Set<String>): ToolParse {
         val trimmed = raw.trim()
-        if (!trimmed.startsWith("{")) return ToolParse(raw, JsonArray())
-        val o = runCatching { JsonParser.parseString(trimmed).asJsonObject }.getOrNull()
-            ?: return ToolParse(raw, JsonArray())
-        if (o.str("type") != "tool_calls") return ToolParse(raw, JsonArray())
-        val list = o.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
-            ?: return ToolParse(raw, JsonArray())
+        // 容忍 ```json ``` 围栏
+        val unfenced = if (trimmed.startsWith("```")) {
+            trimmed.removePrefix("```json").removePrefix("```").trimEnd('`').trim()
+        } else trimmed
+
+        // 1) 整段就是一个信封
+        parseEnvelopeObject(unfenced, allowedNames)?.let { p ->
+            if (p.calls.size() > 0) return p
+        }
+        // 2) 正文里混了信封：从最早的 `{` 起截到配平的 `}` 再试
+        if (trimmed.contains("{")) {
+            val start = trimmed.indexOf('{')
+            val end = matchingBrace(trimmed, start)
+            if (end > start) {
+                val obj = trimmed.substring(start, end + 1)
+                parseEnvelopeObject(obj, allowedNames)?.let { p ->
+                    if (p.calls.size() > 0) {
+                        val before = trimmed.substring(0, start).trim()
+                        val after = trimmed.substring(end + 1).trim()
+                        return ToolParse(listOf(before, after).filter { it.isNotEmpty() }.joinToString("\n"), p.calls)
+                    }
+                }
+            }
+        }
+        return ToolParse(raw, JsonArray())
+    }
+
+    /** 配平大括号，返回与 start 处 `{` 配对的 `}` 下标（找不到返回 -1）。 */
+    private fun matchingBrace(s: String, start: Int): Int {
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (i in start until s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+                continue
+            }
+            when (c) {
+                '"' -> inStr = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun normKey(raw: String): String =
+        raw.lowercase().filter { it.isLetterOrDigit() }
+
+    /** 工具名归一化匹配：`shellexecute` → `shell_execute`。 */
+    private fun matchAllowed(rawName: String, allowed: Set<String>): String? {
+        if (rawName in allowed) return rawName
+        val n = normKey(rawName)
+        if (n.isEmpty()) return null
+        return allowed.firstOrNull { normKey(it) == n }
+    }
+
+    private fun parseEnvelopeObject(jsonText: String, allowedNames: Set<String>): ToolParse? {
+        val o = runCatching { JsonParser.parseString(jsonText).asJsonObject }.getOrNull() ?: return null
+        val type = normKey(o.str("type"))
+        val list = firstCallsArray(o)
+        // 类型认：toolcalls / tool_call / calltools / 空但带数组
+        val typeOk = type.isEmpty() || type == "toolcalls" || type == "toolcall" || type == "calltool" || type == "functioncall" || type == "functioncalls"
+        if (!typeOk || list == null) return null
+
         val calls = JsonArray()
+        val seen = java.util.HashSet<String>()
         var i = 0
         for (el in list) {
-            val co = el.takeIf { it.isJsonObject }?.asJsonObject ?: return ToolParse(raw, JsonArray())
-            val name = co.str("name")
-            if (name.isEmpty() || (allowedNames.isNotEmpty() && name !in allowedNames)) return ToolParse(raw, JsonArray())
-            val args = co.get("arguments")
+            val co = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            // 兼容 {"name":..} 与 OpenAI 的 {"function":{...}}
+            val fn = co.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: co
+            val rawName = fn.str("name").ifEmpty { co.str("name") }
+            if (rawName.isEmpty()) continue
+            val name = if (allowedNames.isEmpty()) rawName else matchAllowed(rawName, allowedNames) ?: continue
+            val args = fn.get("arguments") ?: fn.get("parameters") ?: fn.get("parameters")
             val argStr = when {
                 args == null || args.isJsonNull -> "{}"
-                args.isJsonPrimitive -> args.asString
+                args.isJsonPrimitive -> runCatching { args.asString }.getOrDefault("{}")
                 else -> args.toString()
             }
+            // 去重：模型重复吐同一调用（见上面实测）只保留一条
+            val key = name + "\u0000" + argStr
+            if (!seen.add(key)) continue
             calls.add(JsonObject().apply {
                 addProperty("id", "call_db_${i}_${System.nanoTime() % 100000}")
                 addProperty("type", "function")
@@ -210,9 +294,21 @@ internal object DoubaoWorkProtocol {
             })
             i++
         }
-        if (calls.size() == 0) return ToolParse(raw, JsonArray())
+        if (calls.size() == 0) return null
         val content = o.str("content")
         return ToolParse(content, calls)
+    }
+
+    /** 找信封里的调用数组：`tool_calls` / `toolcalls` / `calls` 都认。 */
+    private fun firstCallsArray(o: JsonObject): JsonArray? {
+        for (k in o.keySet()) {
+            val nk = normKey(k)
+            if (nk == "toolcalls" || nk == "calls" || nk == "functioncalls") {
+                val v = o.get(k)
+                if (v != null && v.isJsonArray) return v.asJsonArray
+            }
+        }
+        return null
     }
 
     // ------------------------------------------------------------------ 上游 payload

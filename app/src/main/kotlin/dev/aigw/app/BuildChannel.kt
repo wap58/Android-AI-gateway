@@ -27,4 +27,21 @@ object BuildChannel {
 
     /** 界面徽标文案。 */
     fun badge(context: Context): String = if (isCi(context)) "CI 测试版" else "正式版"
+
+    /**
+     * 构建时注入的 CI 构建号（`.ci-build-number`）；读不到 / 正式版返回 0。
+     *
+     * ★ 用于「是否真有新版本」比较：远端 CI 版本号形如 `1.2.2-ci.33`，
+     *   本地也必须带上同一串号才能判出「同号不算更新」。
+     */
+    fun ciNumber(context: Context): Int = runCatching {
+        context.getString(R.string.build_ci_number).trim().toIntOrNull() ?: 0
+    }.getOrDefault(0)
+
+    /** 带构建号的完整本地版本串（`1.2.2-ci.33`），展示/比较用。 */
+    fun fullVersion(context: Context, versionName: String): String {
+        if (!isCi(context)) return versionName
+        val n = ciNumber(context)
+        return if (n > 0) "$versionName-ci.$n" else "$versionName-ci"
+    }
 }

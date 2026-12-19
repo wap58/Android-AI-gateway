@@ -92,13 +92,16 @@ internal class DoubaoWorkSseTransformer(
         }.toString()
     }
 
+    /** 上游已回复完结（`SSE_REPLY_END` + `end_type=3`）：不再读后续字节。 */
+    private var replyDone = false
+
     private fun pump() {
         val parser = DoubaoWorkProtocol.TextParser()
         try {
             BufferedReader(InputStreamReader(source, Charsets.UTF_8)).use { reader ->
                 var eventName = ""
                 val dataLines = ArrayList<String>()
-                while (true) {
+                while (!replyDone) {
                     val line = reader.readLine() ?: break
                     when {
                         line.startsWith("event:") -> eventName = line.substring(6).trim()
@@ -109,11 +112,12 @@ internal class DoubaoWorkSseTransformer(
                                 dataLines.clear()
                             }
                             eventName = ""
+                            if (replyDone) break
                         }
                         else -> Unit
                     }
                 }
-                if (dataLines.isNotEmpty()) handleEvent(eventName, dataLines.joinToString("\n"), parser)
+                if (!replyDone && dataLines.isNotEmpty()) handleEvent(eventName, dataLines.joinToString("\n"), parser)
             }
         } catch (_: Throwable) {
             // 中途断开：保留已收内容
@@ -136,6 +140,30 @@ internal class DoubaoWorkSseTransformer(
             emitError(err.kind, err.message, err.code)
             sawError = true
             return
+        }
+        // ★ 2026-12-19 实测（豆包工作）：`SSE_REPLY_END` + `end_type=3` 表示回答完成，
+        //   **但上游不断开连接**。不在这里收尾 → pump 一直挂着 → SseResponse 的 onClosed
+        //   不触发 → 并发许可（gateHandle）永不释放 → 该账号在途数卡在 1 →
+        //   之后每次请求都 503「可能都在途/已试过」（用户截图）。
+        //   参考实现（doubaowork2api transport.py）同样在此 return。
+        if (trimmed.contains("SSE_REPLY_END") || eventName == "SSE_REPLY_END") {
+            val endType = o.get("end_type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            if (endType == "3" || endType.isEmpty()) {
+                replyDone = true
+                // 仍要把这一帧里可能的文本块吃掉（end_type=3 一般不带内容，稳妥起见）
+                val frags = parser.feed(o)
+                for ((kind, text) in frags) {
+                    if (text.isEmpty()) continue
+                    if (kind == "reasoning") {
+                        collectedReasoning.append(text)
+                        if (!toolBridge) emitDelta("reasoning_content", text, null)
+                    } else if (toolBridge) buffered.append(text) else {
+                        collected.append(text)
+                        emitDelta("content", text, null)
+                    }
+                }
+                return
+            }
         }
         val fragments = parser.feed(o)
         for ((kind, text) in fragments) {

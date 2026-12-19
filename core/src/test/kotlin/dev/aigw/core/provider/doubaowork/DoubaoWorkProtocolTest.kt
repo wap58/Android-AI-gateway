@@ -117,4 +117,33 @@ class DoubaoWorkProtocolTest {
         assertTrue(q.contains("web_id=123456"))
         assertTrue(q.contains("fp=verify_123456"))
     }
+
+    @Test
+    fun `额度窗口里的千分位字符串能被解析`() {
+        // 2026-12-19 实测真实响应：total_amount="7,300" used_amount="4,073"（带逗号字符串）。
+        // 旧实现 toDoubleOrNull() 全为 null → found=false → 界面报「不支持额度刷新」。
+        val resp = com.google.gson.JsonParser.parseString(
+            """{"code":0,"data":{"incentive_quota_section":{"window_limit_groups":[{"feature_group":"doubao_activity_reward_quota","feature_group_name":"活动赠送额度","window_limits":[{"total_amount":"7,300","used_amount":"4,073","window_type":3}]}]},"window_limit_section":{"window_limit_groups":[{"feature_group_name":"基础额度","window_limits":[{"total_amount":"7,200","used_amount":"0","window_type":4}]}]}}}"""
+        ).asJsonObject
+        val info = DoubaoWorkProvider.readQuotaForTest(resp)
+        assertTrue(info != null, "应解析出额度")
+        // 没有顶层 quota_remaining_amount 时：余额 = 各窗口剩余求和（7200 + 3227 = 10427），
+        // 不再是「只取一个窗口」（旧 bug：显示 2000 / 7200）。
+        assertEquals(7200L + (7300L - 4073L), info!!.balance, "余额应为全部窗口剩余之和")
+        assertTrue(info.detail.contains("活动赠送额度"), "活动窗口也要列出：${info.detail}")
+        assertTrue(info.detail.contains("7300") || info.detail.contains("7,300") || info.detail.contains("3227"), info.detail)
+    }
+
+    @Test
+    fun `有顶层汇总时余额取 quota_remaining_amount 并展示套餐加赠送明细`() {
+        // 2026-12-19 真实响应关键字段（官方页面显示「可用额度 10,427 = 套餐 7,200 + 赠送 3,227」）
+        val resp = com.google.gson.JsonParser.parseString(
+            """{"code":0,"data":{"quota_remaining_amount":"10,427","quota_blance_usage":[{"category":1,"title":"套餐","total_amount":"7,200","used_amount":"0"},{"category":3,"title":"赠送","total_amount":"7,300","used_amount":"4,073"}],"window_limit_section":{"window_limit_groups":[{"feature_group":"monthly_quota","feature_group_name":"","window_limits":[{"total_amount":"7,200","used_amount":"0"}]}]},"incentive_quota_section":{"window_limit_groups":[{"feature_group":"doubao_activity_reward_quota","feature_group_name":"活动赠送额度","window_limits":[{"total_amount":"7,300","used_amount":"4,073"}]}]}}}"""
+        ).asJsonObject
+        val info = DoubaoWorkProvider.readQuotaForTest(resp)
+        assertTrue(info != null)
+        assertEquals(10427L, info!!.balance, "余额应为官方总可用额度")
+        assertTrue(info.detail.contains("套餐 剩 7200/7200"), info.detail)
+        assertTrue(info.detail.contains("赠送 剩 3227/7300"), info.detail)
+    }
 }

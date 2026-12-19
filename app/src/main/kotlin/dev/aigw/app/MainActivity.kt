@@ -355,9 +355,10 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissUpdate() },
             title = {
-                // 远端版本形如 0.0.9.27（末段是 versionCode），标题只展示主版本三段
-                val parts = info.version.split('.')
-                val shown = if (parts.size > 3) parts.dropLast(1).joinToString(".") else info.version
+                // ★ 2026-12-19 用户反馈：CI 版提示框只显示「1.2.2-ci」，看不出是哪个构建号。
+                //   原来按 `.` 切分、超过 3 段就丢最后一段 —— 把 `1.2.2-ci.33` 的 `33` 切丢了。
+                //   现在完整显示远端版本号（`1.2.2-ci.33` / `1.2.2`）。
+                val shown = info.version.trim().removePrefix("v").removePrefix("V")
                 Text("发现新版本 $shown")
             },
             text = {

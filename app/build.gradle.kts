@@ -58,7 +58,7 @@ android {
         // 1.1.6：豆包并入每日自动签到（含「今天签完了吗」的判定）
         // 1.2.0：小浣熊验证码稳定性（保留设备 Cookie + 三轮点击重试）；
         //        小浣熊移动端首登 3000；Qoder 免费版标为不适用
-        versionCode = 268
+        versionCode = 270
         versionName = "1.2.2"
 
         // ★ 构建通道标记（2026-12-18 用户要求）：不改版本号命名规则，
@@ -67,6 +67,11 @@ android {
         val buildChannel = (project.findProperty("tydBuildChannel") as String?)?.trim().orEmpty()
             .ifEmpty { "formal" }
         resValue("string", "build_channel", buildChannel)
+        // ★ CI 构建号（2026-12-19）：更新比较要把它拼回本地版本（1.2.2-ci.33），
+        //   否则本地「1.2.2-ci」与远端「1.2.2-ci.33」比永远判成有新版本。
+        //   CI workflow 传 -PtydCiNumber=$(cat .ci-build-number)；本地/正式版为 0。
+        val ciNumber = (project.findProperty("tydCiNumber") as String?)?.trim().orEmpty().ifEmpty { "0" }
+        resValue("string", "build_ci_number", ciNumber)
     }
 
     buildFeatures {

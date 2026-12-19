@@ -274,24 +274,43 @@ class GatewayHttpServer(
         val out = com.google.gson.JsonObject()
         val prov = engine.registry.get(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
         out.addProperty("providerRegistered", prov != null)
-        val checkinEntries = runCatching { engine.doubaoAccounts.all() }.getOrDefault(emptyList())
-        out.addProperty("checkinAccounts", checkinEntries.size)
-        val poolAccounts = engine.accounts(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
-        out.addProperty("poolAccounts", poolAccounts.size)
-        val arr = com.google.gson.JsonArray()
-        for (a in poolAccounts) {
-            val raw = engine.account(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID, a.uid)?.secret.orEmpty()
-            val cred = dev.aigw.core.provider.doubaowork.DoubaoWorkCredential.parse(raw)
-            arr.add(com.google.gson.JsonObject().apply {
-                addProperty("uid", a.uid)
-                addProperty("nickname", a.nickname)
-                addProperty("hasSession", cred?.hasSession == true)
-                addProperty("deviceId", cred?.deviceId?.take(6) ?: "")
-                addProperty("credits", a.credits)
-                addProperty("creditsKnown", a.creditsKnown)
+
+        // 1) 签到表：逐条给出 cookie 是否可用、解析结果（不打印 cookie 值）
+        val entries = runCatching { engine.doubaoAccounts.all() }.getOrElse { emptyList() }
+        out.addProperty("checkinAccounts", entries.size)
+        val ce = com.google.gson.JsonArray()
+        for (e in entries) {
+            val cred = dev.aigw.core.provider.doubaowork.DoubaoWorkCredential.parse(e.cookie)
+            ce.add(com.google.gson.JsonObject().apply {
+                addProperty("uid", e.uid)
+                addProperty("nickname", e.nickname)
+                addProperty("cookieLen", e.cookie.length)
+                addProperty("cookieUsable", dev.aigw.core.provider.doubao.DoubaoCheckin.cookieUsable(e.cookie))
+                addProperty("hasSessionid", e.cookie.contains("sessionid="))
+                addProperty("parsed", cred != null)
+                addProperty("accountId", cred?.accountId ?: "")
+                addProperty("credHasSession", cred?.hasSession ?: false)
             })
         }
-        out.add("accounts", arr)
+        out.add("checkinEntries", ce)
+
+        // 2) 再跑一次同步（幂等），报告新增数
+        val added = runCatching { engine.syncDoubaoWorkAccounts() }.getOrElse { -1 }
+        out.addProperty("syncAdded", added)
+        out.addProperty("poolAccountsAfterSync",
+            runCatching { engine.accounts(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID).size }.getOrDefault(-1))
+
+        // 3) suppressed 表
+        out.addProperty("suppressed", runCatching { engine.dbgSuppressedDoubaoWork() }.getOrDefault("(unreadable)"))
+
+        // 4) 并发闸门的在途数（「可能都在途/已试过」的 503 就看这个）
+        val gate = engine.concurrencyGate
+        out.addProperty("inFlightGlobal", gate.inFlightGlobal())
+        val inFlight = com.google.gson.JsonObject()
+        for (a in runCatching { engine.accounts(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID) }.getOrDefault(emptyList())) {
+            inFlight.addProperty(a.uid, gate.inFlightOf("${dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID}/${a.uid}"))
+        }
+        out.add("inFlight", inFlight)
         return json(200, out.toString())
     }
 
@@ -900,6 +919,13 @@ class GatewayHttpServer(
         }
         } finally {
             pendingGate?.release()
+            // ★ 2026-12-19 诊断：走到这里还有「在途」的黑手排查 —— 若 return 的流式分支
+            //   onClosed 没被调到，许可就永远卡在 1，之后所有请求 503「可能都在途」。
+            //   这里加一条只在 verbose 下的日志，并且**超时兜底**：记录当前在途数。
+            if (engine.verboseLogging()) {
+                val inflight = engine.concurrencyGate.inFlightGlobal()
+                if (inflight > 0) log("诊断：chatCompletions 退出时全局在途=$inflight")
+            }
         }
 
         val allErrors = routeErrors.joinToString("；")

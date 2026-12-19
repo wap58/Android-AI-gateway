@@ -56,9 +56,6 @@ object DoubaoWorkUi : ProviderUi {
 
     @Composable
     override fun LoginEntry(accounts: List<AccountStatus>, actions: ProviderUiActions) {
-        var raw by remember { mutableStateOf("") }
-        var note by remember { mutableStateOf("") }
-
         SectionCard {
             SectionLabel("登录豆包工作")
             Text(
@@ -88,60 +85,6 @@ object DoubaoWorkUi : ProviderUi {
                     Text("登录其他账号")
                 }
             }
-        }
-
-        SectionCard {
-            SectionLabel("或者粘贴 Cookie")
-            Text(
-                text = "在 www.doubao.com 登录后，从浏览器 F12 里复制完整 Cookie（至少含 sessionid / sessionid_ss）。" +
-                    "也可粘贴 JSON（含 deviceId、webId）。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedTextField(
-                value = raw,
-                onValueChange = { raw = it },
-                label = { Text("Cookie 或账号 JSON") },
-                singleLine = false,
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = note,
-                onValueChange = { note = it },
-                label = { Text("备注名（可选）") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(
-                onClick = {
-                    val text = raw.trim()
-                    if (text.isEmpty()) {
-                        actions.onNotice("请先粘贴 Cookie")
-                        return@Button
-                    }
-                    // 备注名放 JSON 里（凭证解析认 name）
-                    val payload = if (text.startsWith("{")) {
-                        text
-                    } else if (note.trim().isNotEmpty()) {
-                        JsonObject().apply {
-                            addProperty("cookie", text)
-                            addProperty("name", note.trim())
-                        }.toString()
-                    } else text
-                    actions.onImport(id, payload)
-                    raw = ""
-                    note = ""
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("添加豆包工作账号")
-            }
-            Text(
-                text = "deviceId 缺省时会自动向官方启动接口补齐。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 

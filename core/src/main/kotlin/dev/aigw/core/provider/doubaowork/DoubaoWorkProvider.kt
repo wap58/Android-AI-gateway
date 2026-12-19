@@ -473,36 +473,101 @@ class DoubaoWorkProvider(
     override fun creditInfo(account: ProviderAccount): CreditInfo? {
         val cred = credentialOf(account) ?: return null
         val (device, webId) = ensureDevice(account, cred)
-        val resp = metadataPost(cred, DoubaoWorkConstants.PATH_QUOTA, "{}", "quota", device, webId) ?: return null
-        // 遍历 window_limits：total_amount / used_amount
-        var total = 0.0
-        var used = 0.0
-        var found = false
-        fun walk(v: Any?, depth: Int) {
-            if (depth > 20 || v == null) return
-            when (v) {
-                is JsonArray -> v.forEach { walk(it, depth + 1) }
-                is JsonObject -> {
-                    val limits = v.get("window_limits")?.takeIf { it.isJsonArray }?.asJsonArray
-                    if (limits != null) {
-                        for (el in limits) {
-                            val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                            val t = o.get("total_amount")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull()
-                            val u = o.get("used_amount")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull()
-                            if (t != null) {
-                                total += t
-                                used += u ?: 0.0
-                                found = true
-                            }
-                        }
-                    }
-                    for ((_, child) in v.entrySet()) walk(child, depth + 1)
+        val resp = metadataPost(cred, DoubaoWorkConstants.PATH_QUOTA, "{}", "quota", device, webId)
+            ?: return null
+        readQuota(resp)?.let { return it }
+        // 参照实现（doubaowork2api benefits.quota）：quota 没有窗口时退回 overview
+        val ov = metadataPost(
+            cred, DoubaoWorkConstants.PATH_OVERVIEW,
+            """{"product_line":"membership"}""", "overview", device, webId,
+        ) ?: return null
+        return readQuota(ov)
+    }
+
+    /**
+     * 解析额度响应里的全部 `window_limits`。
+     *
+     * ★ 2026-12-19 实测：`total_amount` / `used_amount` 是带千分位的**字符串**
+     *   （`"7,300"` / `"4,073"`）—— 原来直接 `toDoubleOrNull()` 永远 null →
+     *   `found=false` → 返回 null → 界面报「该供应商不支持额度刷新」。
+     *   参考实现也不把 5h/7d/月 窗口相加（「Retain independent allowance windows」），
+     *   这里各窗口独立展示在 detail 里，余额取「主窗口（非活动赠送）剩余」。
+     */
+    /** `feature_group` → 可读名（feature_group_name 为空时的兜底）。 */
+    private fun quotaGroupLabel(group: String): String? = when (group.lowercase()) {
+        "monthly_quota" -> "月度额度"
+        "doubao_activity_reward_quota" -> "活动赠送额度"
+        else -> null
+    }
+
+    internal fun readQuota(resp: JsonObject): CreditInfo? {
+        val windows = ArrayList<Triple<String, Long, Long>>() // 名称, 剩余, 总量
+        fun num(v: com.google.gson.JsonElement?): Double? {
+            val raw = v?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            return raw.replace(",", "").replace("%", "").toDoubleOrNull()
+        }
+        fun walk(v: com.google.gson.JsonElement?, group: String, depth: Int) {
+            if (v == null || depth > 20) return
+            if (v.isJsonArray) {
+                for (el in v.asJsonArray) walk(el, group, depth + 1)
+                return
+            }
+            if (!v.isJsonObject) return
+            val o = v.asJsonObject
+            // ★ 2026-12-19 实测：月度那组 `feature_group_name` 是**空字符串**，
+            //   要按 `feature_group`（monthly_quota）兜底给可读名，否则 detail 里是「 剩 7200/7200」。
+            val name = o.get("feature_group_name")?.takeIf { it.isJsonPrimitive }?.asString
+                ?.takeIf { it.isNotEmpty() }
+                ?: quotaGroupLabel(o.get("feature_group")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
+                ?: group
+            val limits = o.get("window_limits")?.takeIf { it.isJsonArray }?.asJsonArray
+            if (limits != null) {
+                for (el in limits) {
+                    val row = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val total = num(row.get("total_amount")) ?: continue
+                    val used = num(row.get("used_amount")) ?: 0.0
+                    windows.add(Triple(name, (total - used).toLong().coerceAtLeast(0), total.toLong()))
                 }
             }
+            for ((_, child) in o.entrySet()) {
+                if (child.toString().length > 200_000) continue
+                walk(child, name, depth + 1)
+            }
         }
-        walk(resp.get("data"), 0)
-        if (!found) return null
-        return CreditInfo(balance = (total - used).toLong().coerceAtLeast(0), known = true, detail = "豆包额度")
+        walk(resp.get("data"), "", 0)
+
+        // ★ 2026-12-19 修：余额必须是**总可用额度**（`quota_remaining_amount` 顶层汇总），
+        //   不是单个窗口的剩余。截图里官方「可用额度 10,427 = 套餐 7,200 + 赠送 3,227」；
+        //   旧实现只取「主窗口」（不含活动/赠送那个）或兜底取活动窗口 → 只显示 2000 或 7200。
+        val data = resp.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+        val totalRemaining = num(data?.get("quota_remaining_amount"))?.toLong()
+        // 明细优先用官方汇总的 quota_blance_usage（套餐 / 赠送 各一条）
+        val usage: JsonArray? = data?.get("quota_blance_usage")?.takeIf { it.isJsonArray }?.asJsonArray
+        val usageDetail = ArrayList<String>()
+        if (usage != null) {
+            for (el in usage) {
+                val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val title = o.get("title")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                    .ifEmpty { o.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty() }
+                    .ifEmpty { "额度" }
+                val total = num(o.get("total_amount")) ?: continue
+                val used = num(o.get("used_amount")) ?: 0.0
+                val left = (total - used).toLong().coerceAtLeast(0)
+                usageDetail.add("$title 剩 $left/${total.toLong()}")
+            }
+        }
+        val detail = when {
+            usageDetail.isNotEmpty() -> usageDetail.joinToString("；")
+            windows.isNotEmpty() -> windows.joinToString("；") { "${it.first.ifEmpty { "额度" }} 剩 ${it.second}/${it.third}" }
+            else -> ""
+        }
+        if (totalRemaining != null) {
+            return CreditInfo(balance = totalRemaining, known = true, detail = detail)
+        }
+        if (windows.isEmpty()) return null
+        // 兜底（响应里没有顶层汇总时）：各窗口剩余求和（不再只取一个窗口）
+        return CreditInfo(balance = windows.sumOf { it.second }, known = true, detail = detail)
     }
 
     // ------------------------------------------------------------------ 错误分类
@@ -530,6 +595,9 @@ class DoubaoWorkProvider(
     }
 
     companion object {
+        /** 测试入口：解析额度响应（[readQuota] 是 internal）。 */
+        fun readQuotaForTest(resp: JsonObject): CreditInfo? = DoubaoWorkProvider().readQuota(resp)
+
         const val ID = "doubaowork"
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 300_000

@@ -424,7 +424,10 @@ class GatewayEngine(
         if (registerBuiltins) registerBuiltinProviders(this)
         reloadCustomProviders()
         // 已有豆包签到账号 → 自动同步进 doubaowork 账号池（老用户不必重新贴 Cookie）
-        runCatching { syncDoubaoWorkAccounts() }
+        runCatching { syncDoubaoWorkAccounts() }.onFailure {
+            // 以前静默吞掉：出问题时账号就是不出现且没有任何线索
+            runCatching { logWarn("启动同步豆包工作账号失败：${it.javaClass.simpleName}: ${it.message}") }
+        }
         installProxy()
         sanitizer.reloadPipeline(securitySettings.extraWords)
         lastAutoPurgeDay = nowMillis() / DAY_MILLIS
@@ -1045,6 +1048,9 @@ class GatewayEngine(
             }.toMutableSet()
         }.getOrDefault(mutableSetOf())
     }
+
+    /** 诊断：当前被记为「用户手动删掉、同步不复活」的豆包工作 uid 列表。 */
+    internal fun dbgSuppressedDoubaoWork(): String = doubaoWorkSuppressed.joinToString(",")
 
     private fun suppressDoubaoWork(uid: String) {
         if (doubaoWorkSuppressed.add(uid)) {

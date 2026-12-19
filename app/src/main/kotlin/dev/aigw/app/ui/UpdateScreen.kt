@@ -294,10 +294,15 @@ private fun installedVersionLabel(context: android.content.Context): String = ru
     @Suppress("DEPRECATION")
     val code = pkg.versionCode
     val parts = name.split('.')
-    val display = if (parts.size > 3 && parts.last().toIntOrNull() == code) {
+    var display = if (parts.size > 3 && parts.last().toIntOrNull() == code) {
         parts.dropLast(1).joinToString(".")
     } else {
         name
+    }
+    // ★ 2026-12-19：CI 包也显示构建号（1.2.2-ci.33），否则只看「1.2.2」+ 徽标不知道是哪个 CI 包
+    if (BuildChannel.isCi(context)) {
+        val n = BuildChannel.ciNumber(context)
+        if (n > 0 && !display.contains("-ci", ignoreCase = true)) display = "$display-ci.$n"
     }
     "$display（build $code）"
 }.getOrDefault("未知")
