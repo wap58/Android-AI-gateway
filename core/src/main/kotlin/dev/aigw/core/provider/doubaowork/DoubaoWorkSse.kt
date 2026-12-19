@@ -172,7 +172,8 @@ internal class DoubaoWorkSseTransformer(
 
     /** 诊断串（只读）。 */
     fun diagnostics(): String = "events=" + eventLog.toList().takeLast(30).joinToString(",") +
-        " collected=" + collected.length + " buffered=" + buffered.length + " reasoning=" + collectedReasoning.length
+        " collected=" + collected.length + " buffered=" + buffered.length + " reasoning=" + collectedReasoning.length +
+        " fullMsg{" + lastFullMsgSummary + "}"
 
     private fun handleEvent(eventName: String, raw: String, parser: DoubaoWorkProtocol.TextParser) {
         if (closed || sawError) return

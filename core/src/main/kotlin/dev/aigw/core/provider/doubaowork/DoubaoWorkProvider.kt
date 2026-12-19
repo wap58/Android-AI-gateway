@@ -516,6 +516,19 @@ class DoubaoWorkProvider(
         }
     }
 
+    /** 清掉某账号（可选指定模型）的主对话缓存：下一轮会新建豆包话题。 */
+    fun resetNativeSession(accountUid: String, modelKey: String = "") {
+        synchronized(sessionsLock) {
+            val drop = sessions.keys.filter { k ->
+                val s = sessions[k] ?: return@filter false
+                s.accountUid == accountUid && (modelKey.isEmpty() || s.modelKey == modelKey)
+            }
+            drop.forEach { sessions.remove(it) }
+            if (drop.isNotEmpty()) persistSessions()
+            log("豆包主对话已重置（$accountUid${if (modelKey.isNotEmpty()) "/$modelKey" else ""}，清 ${drop.size} 条）")
+        }
+    }
+
     // ------------------------------------------------------------------ 对话
 
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {

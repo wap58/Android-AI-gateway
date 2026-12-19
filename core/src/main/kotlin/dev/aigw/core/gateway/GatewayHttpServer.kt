@@ -271,6 +271,21 @@ class GatewayHttpServer(
      */
     private fun dbgDoubao(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         if (!isLocalhost(session)) return json(403, "{}")
+        // /v1/dbg/doubao?reset=1[&uid=xxx] → 重置豆包主对话（清会话缓存，下一轮新建话题）
+        if (session.parms["reset"] == "1") {
+            val uid = session.parms["uid"].orEmpty()
+            val prov = engine.registry.get(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
+                as? dev.aigw.core.provider.doubaowork.DoubaoWorkProvider
+            if (prov == null) return json(404, """{"ok":false,"error":"provider missing"}""")
+            val targets = if (uid.isNotEmpty()) listOf(uid) else
+                runCatching { engine.accounts(prov.id).map { it.uid } }.getOrDefault(emptyList())
+            var n = 0
+            for (u in targets) {
+                runCatching { prov.resetNativeSession(u) }
+                n++
+            }
+            return json(200, """{"ok":true,"reset":$n}""")
+        }
         val out = com.google.gson.JsonObject()
         val prov = engine.registry.get(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
         out.addProperty("providerRegistered", prov != null)
