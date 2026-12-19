@@ -76,8 +76,8 @@ object DoubaoWorkUi : ProviderUi {
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = if (chatOn) "已开启：模型列表会出现豆包工作模型，可发起对话（反代质量不稳定）"
-                        else "已关闭（默认）：模型列表不出现豆包模型；签到与额度查询照常可用",
+                        text = if (chatOn) "已开启：模型列表会出现豆包工作模型，可发起对话（当前反代不完美，不建议开启）"
+                        else "已关闭（默认）：模型列表不出现豆包模型；签到与额度查询照常可用。当前对话反代不完美，不建议开启",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

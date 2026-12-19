@@ -275,6 +275,12 @@ fun ProviderDetailScreen(
                 actions = actions,
             )
         } else {
+        // ★ 供应商专属设置（目前只有豆包工作的「对话反代」开关）放到**最上面**：
+        //   用户要求「开关放到顶上」，因为它是影响该供应商能否对话的主开关。
+        ui.SettingsSection(viewModel.providerSettings(providerId)) { updated ->
+            viewModel.updateProviderSettings(providerId, updated)
+        }
+
         // LoginEntry 自带卡片，这里不再包一层，避免双层卡片
         ui.LoginEntry(accounts, actions)
 
@@ -287,10 +293,6 @@ fun ProviderDetailScreen(
                 }
                 OutlineActionButton("刷新额度") { actions.onRefreshCredits(providerId, null) }
             }
-        }
-
-        ui.SettingsSection(viewModel.providerSettings(providerId)) { updated ->
-            viewModel.updateProviderSettings(providerId, updated)
         }
         }
     }
