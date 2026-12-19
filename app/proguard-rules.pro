@@ -7,3 +7,9 @@
 -dontwarn javax.annotation.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn com.google.j2objc.annotations.**
+
+# 腾讯 QIMEI 出票 SDK（libqimei.so）通过 JNI 按类名反射加载：
+# - com.tencent.qimei.codez.jni.X 的 native 方法名要与 so 里 FindClass/GetStaticMethodID 对上
+# - com.tencent.qimei.uin.U 是 so 在 JNI_OnLoad 里按类名找的占位类，被混淆/裁剪会导致整个库加载失败
+-keep class com.tencent.qimei.** { *; }
+-dontwarn com.tencent.qimei.**
