@@ -22,6 +22,15 @@ object VersionCompare {
     /** 带字母的是测试版（`1.0.0-ci.1`），纯数字是正式版（`1.0.0`）。 */
     private fun isPrerelease(v: String): Boolean = Regex("""[A-Za-z]""").containsMatchIn(v)
 
+    /**
+     * 从公开版 Release 正文里解析 versionCode（「构建版本：v1.2.2 (vc244)」→ 244）；解析不到返回 0。
+     *
+     * ★ 2026-12-19：只比版本字符串会让「公开版 1.2.2 (vc244)」被判成比「CI 1.2.2-ci.34 (vc285)」新
+     *   （同主版本时正式版 > 测试版）→ CI 用户被一直提示更新到公开版。有 vc 就按 vc 比。
+     */
+    fun remoteVersionCode(notes: String): Int =
+        Regex("""(?i)\(vc(\d+)\)""").find(notes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
     /** 远端版本比本地新返回 true。 */
     fun isNewer(remote: String, local: String): Boolean {
         val r = nums(remote)

@@ -727,6 +727,19 @@ class GatewayEngine(
     fun providerSettings(id: String): ProviderSettings =
         providerSettingsCache.getOrPut(id) { settingsRepository.loadProvider(id) }
 
+    /**
+     * 所有供应商的设置快照（给 AppUiState 用）。
+     *
+     * ★ 2026-12-19：详情页的开关直接读 [providerSettings] 时，值变了但 AppUiState 没变
+     *   （providers/accounts 都没动）→ StateFlow 按 equals 去重 → 不重组 → 开关点完没反应，
+     *   要杀进程重进才看到新状态。把这份快照放进 state，开关状态随刷新立刻反映到界面。
+     */
+    fun allProviderSettings(): Map<String, ProviderSettings> {
+        val out = LinkedHashMap<String, ProviderSettings>()
+        for (p in registry.all()) out[p.id] = providerSettings(p.id)
+        return out
+    }
+
     fun updateProviderSettings(id: String, value: ProviderSettings) {
         if (providerSettingsCache[id] == value) return
         providerSettingsCache[id] = value

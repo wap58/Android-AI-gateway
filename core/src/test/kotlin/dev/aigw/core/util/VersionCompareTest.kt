@@ -1,6 +1,7 @@
 package dev.aigw.core.util
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -48,5 +49,12 @@ class VersionCompareTest {
         // 带上 release/agent 之类后缀的历史版本不应崩
         assertTrue(VersionCompare.isNewer("0.3.9.136", "0.3.9.135"))
         assertFalse(VersionCompare.isNewer("0.3.9.135", "0.3.9.136"))
+    }
+
+    @Test
+    fun `从 release 正文解析 vc`() {
+        assertEquals(244, VersionCompare.remoteVersionCode("## 更新内容\n- x\n---\n构建版本：v1.2.2 (vc244)"))
+        assertEquals(0, VersionCompare.remoteVersionCode("没有版本行"))
+        assertEquals(0, VersionCompare.remoteVersionCode(""))
     }
 }

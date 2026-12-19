@@ -277,7 +277,12 @@ fun ProviderDetailScreen(
         } else {
         // ★ 供应商专属设置（目前只有豆包工作的「对话反代」开关）放到**最上面**：
         //   用户要求「开关放到顶上」，因为它是影响该供应商能否对话的主开关。
-        ui.SettingsSection(viewModel.providerSettings(providerId)) { updated ->
+        // ★ 2026-12-19：开关状态从 state 的快照读（而不是实时查 engine）。
+        //   实时查 engine 时值变了 state 没变 → Compose 不重组 → 点了开关看不出状态。
+        //   快照缺这个 provider（首次刷新前）时回退实时查。
+        val providerSettingsSnapshot = state.providerSettings[providerId]
+            ?: viewModel.providerSettings(providerId)
+        ui.SettingsSection(providerSettingsSnapshot) { updated ->
             viewModel.updateProviderSettings(providerId, updated)
         }
 

@@ -225,6 +225,14 @@ data class UpdateInfo(
     val apkUrl: String = "",
     /** 该 Release 的发布时间（毫秒）；0 表示未知。CI 通道靠它识别「同版本号但更新的构建」。 */
     val publishedAt: Long = 0L,
+    /**
+     * 远端包的 versionCode（从 release 正文「构建版本：v1.2.2 (vc244)」里解析）；0 表示没解析到。
+     *
+     * ★ 2026-12-19：只比版本字符串会把「公开版 1.2.2 (vc244)」判成比「CI 1.2.2-ci.34 (vc285)」新
+     *   （同主版本时正式版 > 测试版），于是 CI 用户一直被提示「发现新版本 1.2.2」。
+     *   有 vc 就直接按 vc 比：vc244 比 vc285 旧 → 不算更新。
+     */
+    val versionCode: Int = 0,
 )
 
 sealed interface ModelTestStatus {
@@ -295,6 +303,13 @@ data class AppUiState(
     /** 全部记录汇总（今日 + 历史）。 */
     val total: UsageStats = UsageStats(),
     val providers: List<ProviderInfo> = emptyList(),
+    /**
+     * 各供应商的设置快照（含 options，如豆包工作的 chatEnabled）。
+     *
+     * ★ 2026-12-19：以前详情页开关直接读 engine.providerSettings()，值变了但 state 没变
+     *   → Compose 不重组 → 点了开关看不出状态，必须重启。放进 state 后随 refresh 立即反映。
+     */
+    val providerSettings: Map<String, dev.aigw.core.gateway.ProviderSettings> = emptyMap(),
     val accounts: List<AccountStatus> = emptyList(),
     val customProviders: List<CustomProviderConfig> = emptyList(),
     val models: List<RoutedModel> = emptyList(),
@@ -393,6 +408,7 @@ private class Snapshot(
     val daily: List<UsageStats>,
     val total: UsageStats,
     val providers: List<ProviderInfo>,
+    val providerSettings: Map<String, dev.aigw.core.gateway.ProviderSettings>,
     val accounts: List<AccountStatus>,
     val customProviders: List<CustomProviderConfig>,
     val calls: List<CallRecord>,
@@ -551,6 +567,7 @@ class AppViewModel(
                     daily = engine.callLogStore.dailyStats(System.currentTimeMillis()),
                     total = engine.callLogStore.totalStats(),
                     providers = engine.providers(),
+                    providerSettings = engine.allProviderSettings(),
                     accounts = engine.accounts(),
                     customProviders = engine.settingsRepository.loadCustomProviders(),
                     calls = engine.callLogStore.list(),
@@ -586,6 +603,7 @@ class AppViewModel(
                 daily = snapshot.daily,
                 total = snapshot.total,
                 providers = snapshot.providers,
+                providerSettings = snapshot.providerSettings,
                 accounts = snapshot.accounts,
                 customProviders = snapshot.customProviders,
                 calls = snapshot.calls,
@@ -2194,7 +2212,16 @@ class AppViewModel(
                         val rebuilt = _state.value.updateChannel == UpdateChannel.Beta &&
                             !isNewer(info.version, local) &&
                             info.publishedAt > installedUpdateTime() + 60_000L
-                        if (isNewer(info.version, local) || rebuilt) {
+                        // ★ 2026-12-19 修「CI 最新版还提示更新到公开版 1.2.2」：
+                        //   vc 是唯一单调序列（CI 与正式版共用）。远端能解析出 vc 且**不比本机大**
+                        //   → 绝对不是更新（同版本号 1.2.2 的公开版 vc244 比 CI 的 vc285 旧）。
+                        val localCode = installedVersionCode()
+                        val newer = if (localCode > 0 && info.versionCode > 0) {
+                            info.versionCode > localCode
+                        } else {
+                            isNewer(info.version, local)
+                        }
+                        if (newer || rebuilt) {
                             _state.value = _state.value.copy(updateInfo = info)
                         } else if (manual) {
                             _state.value = _state.value.copy(notice = "已是最新版本（${installedVersionName()}）")
@@ -2269,12 +2296,16 @@ class AppViewModel(
                 java.time.Instant.parse(apkAsset?.get("updated_at")?.asString.orEmpty()).toEpochMilli()
             }.getOrDefault(0L)
             val publishedAt = maxOf(releaseTime, assetTime)
+            // 远端 vc：只从公开版 release 正文「构建版本：v1.2.2 (vc244)」里取。
+            // ★ 测试通道不取：版本名里的 -ci.N 是 CI 构建号，不是 versionCode（拿它跟本机 vc 比会全乱）。
+            val remoteCode = if (beta) 0 else dev.aigw.core.util.VersionCompare.remoteVersionCode(notes)
             return UpdateInfo(
                 version = version,
                 url = url,
                 notes = notes,
                 apkUrl = apkUrl,
                 publishedAt = publishedAt,
+                versionCode = remoteCode,
             )
         } finally {
             conn.disconnect()
@@ -2299,6 +2330,11 @@ class AppViewModel(
     private fun installedVersionName(): String = runCatching {
         app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
     }.getOrDefault("")
+
+    private fun installedVersionCode(): Int = runCatching {
+        @Suppress("DEPRECATION")
+        app.packageManager.getPackageInfo(app.packageName, 0).versionCode
+    }.getOrDefault(0)
 
     /**
      * 用于「有没有新版本」比较的本地版本号。
