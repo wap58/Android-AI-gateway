@@ -13,6 +13,7 @@ import dev.aigw.core.provider.DeviceAuthPoll
 import dev.aigw.core.provider.DeviceAuthTicket
 import dev.aigw.core.provider.DeviceCodeSupport
 import dev.aigw.core.provider.codebuddy.CodeBuddyProvider
+import dev.aigw.core.provider.marvis.MarvisConstants
 import dev.aigw.core.provider.qoder.QoderProvider
 import dev.aigw.core.provider.ErrorKind
 import dev.aigw.core.provider.LoopbackOAuthSupport
@@ -1696,6 +1697,18 @@ class GatewayEngine(
         // scheme 回调只回一枚临时 access token，没有 refresh_token，
         // 几个小时后就 401 TOKEN_EXPIRE 且无法刷新——国际版额度/签到一直失败就是这个原因。
         // 轮询路径能同时拿到 access + refresh，凭证可长期自续。
+        // 微信/QQ OAuth 型（Marvis）：回调地址就是上游自己的 `marvis_oauth` 地址，
+        // WebView 按该前缀拦截拿 code，不需要本地回环端口。
+        if (providerId == MarvisConstants.ID) {
+            val ticket = provider.beginWebLogin("", loginRegion)
+            log("应用内登录开始（OAuth 回调型）：provider=$providerId")
+            return InAppLoginTarget(
+                loginUrl = ticket.loginUrl,
+                callbackUrl = ticket.callbackUrl,
+                providerId = providerId,
+                region = loginRegion,
+            )
+        }
         val (port, path) = when (providerId) {
             RaccoonProvider.ID -> RACCOON_CALLBACK_PORT to RACCOON_CALLBACK_PATH
             TraeProvider.ID -> TRAE_CALLBACK_PORT to TRAE_CALLBACK_PATH
@@ -1719,6 +1732,7 @@ class GatewayEngine(
         RaccoonProvider.ID -> "小浣熊登录"
         TraeProvider.ID -> "Trae 登录"
         CodeBuddyProvider.ID -> "WorkBuddy 登录"
+        MarvisConstants.ID -> "Marvis 登录"
         else -> "登录"
     }
 

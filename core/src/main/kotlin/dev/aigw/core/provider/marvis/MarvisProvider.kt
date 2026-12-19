@@ -1,0 +1,470 @@
+package dev.aigw.core.provider.marvis
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import dev.aigw.core.provider.AggregatedChatCall
+import dev.aigw.core.provider.AuthKind
+import dev.aigw.core.provider.ChatCall
+import dev.aigw.core.provider.CreditInfo
+import dev.aigw.core.provider.ErrorKind
+import dev.aigw.core.provider.FailedChatCall
+import dev.aigw.core.provider.OpenAiSseAggregator
+import dev.aigw.core.provider.Provider
+import dev.aigw.core.provider.ProviderAccount
+import dev.aigw.core.provider.ProviderCapability
+import dev.aigw.core.provider.ProviderHooks
+import dev.aigw.core.provider.ProviderModel
+import dev.aigw.core.provider.ProviderModelCatalogView
+import dev.aigw.core.provider.StreamFailureChatCall
+import dev.aigw.core.provider.StreamingChatCall
+import dev.aigw.core.provider.UpstreamError
+import dev.aigw.core.provider.WebLoginSupport
+import dev.aigw.core.provider.WebLoginTicket
+import dev.aigw.core.util.HttpSupport
+import dev.aigw.core.util.objOrNull
+import dev.aigw.core.util.str
+import java.net.HttpURLConnection
+
+/**
+ * 腾讯 Marvis（马维斯）供应商。
+ *
+ * 上游 `yybadaccess.3g.qq.com` 本身就是 OpenAI 兼容的 Chat Completions，
+ * 所以这里是**透明转发**：只换鉴权头（`Ual-Access-*` + 每次请求现签的 uskey 票据），
+ * 补模型槽位与 tool schema，流式响应按字节转发，不做二次编解码。
+ *
+ * 登录：QQ / 微信 OAuth（内置 WebView 拦截 `marvis_oauth` 回调拿 code）。
+ * 额度：`v3/marvis_get_wallet`（md5 签名）。
+ */
+class MarvisProvider(
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val hooks: ProviderHooks = ProviderHooks(),
+    private val ticketMinter: MarvisTicketMinter = MarvisBeaconTicket,
+    private val loginTypeOf: () -> MarvisConstants.LoginType = { MarvisConstants.LoginType.QQ },
+) : Provider, WebLoginSupport {
+
+    override val id: String = MarvisConstants.ID
+    override val displayName: String = "腾讯 Marvis"
+    override val authKind: AuthKind = AuthKind.WEBVIEW_CALLBACK
+    override val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.CREDIT_REFRESH)
+
+    private val auth = MarvisAuth(ticketMinter = ticketMinter, nowMillis = nowMillis)
+
+    override fun hosts(): List<String> = listOf("yybadaccess.3g.qq.com", "snowflake.qq.com")
+
+    // ------------------------------------------------------------------ 登录
+
+    /** 每次登录生成独立 guid 与 state：上游把登录态绑在登录时的 guid 上。 */
+    override fun beginWebLogin(callbackUrl: String, region: String): WebLoginTicket {
+        val guid = auth.newGuid()
+        val state = auth.newState()
+        val type = MarvisConstants.LoginType.from(region.ifEmpty { loginTypeOf().oauth })
+        synchronized(pending) { pending[state] = guid to type }
+        val loginUrl = auth.authorizeUrl(type, guid, state)
+        // 回调地址是上游固定的 `marvis_oauth` 地址（不是本机回环）：WebView 按前缀拦截。
+        return WebLoginTicket(state, loginUrl, MarvisConstants.LOGIN_CALLBACK_PREFIX)
+    }
+
+    override fun completeWebLogin(callbackUrl: String): ProviderAccount {
+        val code = MarvisAuth.extractCode(callbackUrl)
+            ?: throw IllegalStateException("回调链接缺少授权码（code）")
+        val state = MarvisAuth.stateOf(callbackUrl)
+        val pendingPair = synchronized(pending) {
+            val keys = pending.keys.toList()
+            val picked = if (state != null && pending.containsKey(state)) state else keys.lastOrNull()
+            if (picked == null) null else picked to pending.remove(picked)!!
+        }
+        val pair = pendingPair
+            ?: throw IllegalStateException("登录会话已失效（未找到本次登录的设备标识），请重新点击登录")
+        val guid = pair.second.first
+        val type = pair.second.second
+        val tokens = auth.exchange(code, state, type, guid)
+        // 补昵称/头像（失败不影响登录）
+        val profile = runCatching { auth.fetchProfile(tokens, tokens.accessToken) }.getOrNull()
+        val filled = if (profile != null && profile.first.isNotBlank()) {
+            tokens.copy(nickname = profile.first, avatar = profile.second)
+        } else {
+            tokens
+        }
+        return ProviderAccount(
+            providerId = id,
+            uid = MarvisAccount.uidOf(filled.openid),
+            nickname = filled.nickname.ifEmpty { filled.maskedOpenid() },
+            secret = filled.toJson(),
+        )
+    }
+
+    private val pending = LinkedHashMap<String, Pair<String, MarvisConstants.LoginType>>()
+
+    // ------------------------------------------------------------------ 凭证
+
+    private fun accountOf(account: ProviderAccount): MarvisAccount? = MarvisAccount.parse(account.secret)
+
+    override fun importCredentials(raw: String): ProviderAccount? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        // 粘贴的若是完整回调地址：按回调完成登录（需要本次登录的 pending 映射）
+        if (MarvisAuth.extractCode(text) != null && (text.contains("code=") || text.startsWith("{"))) {
+            return runCatching { completeWebLogin(text) }.getOrNull()
+        }
+        return null
+    }
+
+    override fun refreshAccount(account: ProviderAccount, skewSeconds: Long): ProviderAccount? {
+        val cred = accountOf(account) ?: return null
+        var changed = false
+        var current = cred
+        // 设备指纹缺失时申请（按账号固定，之后固定复用）
+        if (current.qimei36.length != 36 && !MarvisSnowflake.QIMEI_PATTERN.matches(current.qimei36)) {
+            val fresh = MarvisSnowflake.obtain(current.openid, current.epoch, nowMillis())
+            current = current.withQimei(fresh)
+            changed = true
+        }
+        val expiring = current.expiresAt > 0 && current.expiresAt - nowMillis() <= skewSeconds * 1000
+        if (expiring || current.accessToken.isBlank()) {
+            val r = auth.refresh(current)
+            current = current.withTokens(r.accessToken, r.refreshToken, r.expiresAt)
+            changed = true
+        }
+        if (!changed) return null
+        return account.copy(secret = current.toJson())
+    }
+
+    // ------------------------------------------------------------------ 模型
+
+    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
+        if (account == null) return ProviderModelCatalogView(emptyList(), fromFallback = false, error = "")
+        val models = MarvisConstants.MODELS.map { m ->
+            ProviderModel(
+                id = m.id,
+                name = m.id,
+                contextWindow = m.context.toLong(),
+                extra = mapOf(
+                    "vision" to m.vision.toString(),
+                    "reasoning" to m.reasoning.toString(),
+                    "slot" to m.slot,
+                ),
+            )
+        }
+        return ProviderModelCatalogView(models, fromFallback = false, error = "")
+    }
+
+    override fun resolveModel(requested: String): String = MarvisConstants.canonical(requested)
+
+    // ------------------------------------------------------------------ 对话
+
+    override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
+        val cred = accountOf(account) ?: return FailedChatCall(401, "Marvis 凭证无法解析")
+        val root = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
+            ?: return FailedChatCall(400, "请求体不是合法 JSON")
+        val streaming = root.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+        val requested = root.str("model")
+        val slot = MarvisConstants.canonical(requested)
+
+        // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
+        val prepared = MarvisRequestNormalizer.prepare(root, slot)
+
+        val qimei = cred.qimei36.takeIf { it.length == 36 }
+            ?: runCatching { MarvisSnowflake.obtain(cred.openid, cred.epoch, nowMillis()) }.getOrNull()
+            ?: return FailedChatCall(503, "设备指纹（qimei36）申请失败：没有设备指纹就无法签出上游认可的 uskey")
+
+        var refreshed = false
+        var bodyText = prepared.toString()
+        var attempt = 0
+        while (attempt < 3) {
+            attempt++
+            val headers = try {
+                auth.llmHeaders(cred, cred.accessToken, slot, qimei)
+            } catch (e: Exception) {
+                return FailedChatCall(503, e.message ?: "设备指纹出票失败")
+            }
+            val conn = try {
+                HttpSupport.open(
+                    url = MarvisConstants.BASE + MarvisConstants.CHAT_PATH,
+                    method = "POST",
+                    headers = headers,
+                    body = bodyText,
+                    connectTimeoutMs = MarvisConstants.CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = MarvisConstants.READ_TIMEOUT_MS,
+                    allowCompression = false,
+                )
+            } catch (e: Exception) {
+                return FailedChatCall(0, e.message ?: "连接失败")
+            }
+            val status = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                conn.disconnect()
+                return FailedChatCall(0, e.message ?: "连接失败")
+            }
+            if (status in 200..299) {
+                val contentType = conn.contentType.orEmpty()
+                if (contentType.contains("event-stream", ignoreCase = true)) {
+                    if (streaming) {
+                        val tracked = HttpSupport.tracked(conn.inputStream)
+                        return StreamingChatCall(status, tracked, HttpSupport.streamingCloser(conn, tracked))
+                    }
+                    val aggregated = runCatching { OpenAiSseAggregator.aggregate(conn.inputStream, slot) }.getOrDefault("")
+                    HttpSupport.release(conn, true)
+                    if (aggregated.isBlank() || OpenAiSseAggregator.isEmptyCompletion(aggregated)) {
+                        return StreamFailureChatCall(status, UpstreamError(ErrorKind.SERVER, "上游返回了空回复"))
+                    }
+                    return AggregatedChatCall(status, aggregated)
+                }
+                val (text, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.inputStream) }
+                    .getOrDefault("" to false)
+                HttpSupport.release(conn, fullyRead)
+                if (text.isBlank()) {
+                    return StreamFailureChatCall(status, UpstreamError(ErrorKind.SERVER, "上游返回了空回复"))
+                }
+                if (streaming) {
+                    return StreamingChatCall(
+                        status,
+                        OpenAiSseAggregator.completionAsSse(text).byteInputStream(Charsets.UTF_8),
+                    ) { conn.disconnect() }
+                }
+                return AggregatedChatCall(status, text)
+            }
+            val (errText, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
+                .getOrDefault("" to false)
+            HttpSupport.release(conn, fullyRead)
+            // 401 / 登录态过期 → 续期后重试一次
+            if (!refreshed && (status == 401 || errText.contains("4100403") || errText.contains("登录态过期"))) {
+                refreshed = true
+                val r = runCatching { auth.refresh(cred) }.getOrNull()
+                if (r != null) {
+                    val updated = cred.withTokens(r.accessToken, r.refreshToken, r.expiresAt)
+                    hooks.onAccountUpdated(account.copy(secret = updated.toJson()))
+                    return openChat(account.copy(secret = updated.toJson()), openAiBody)
+                }
+            }
+            return FailedChatCall(status, errText)
+        }
+        return FailedChatCall(0, "Marvis 请求失败（重试耗尽）")
+    }
+
+    override fun classify(status: Int, body: String): UpstreamError {
+        val message = runCatching {
+            val o = JsonParser.parseString(body).asJsonObject
+            o.objOrNull("error")?.str("message")?.ifEmpty { null }
+                ?: o.str("message").ifEmpty { null }
+                ?: o.str("msg").ifEmpty { null }
+        }.getOrNull().orEmpty()
+        return when {
+            status == 401 || body.contains("4100403") || body.contains("登录态过期") ->
+                UpstreamError(ErrorKind.SESSION_DEAD, message.ifEmpty { "登录态已过期，请重新登录" })
+            body.contains("4100404") || body.contains("风控拦截") ->
+                UpstreamError(ErrorKind.SOFT_RATE, message.ifEmpty { "上游风控拦截（4100404），请稍后再试" })
+            body.contains("4100406") ->
+                UpstreamError(ErrorKind.CLIENT, message.ifEmpty { "上游内容过滤拒绝（4100406）" })
+            status == 429 || body.contains("3000101") ->
+                UpstreamError(ErrorKind.SOFT_RATE, message.ifEmpty { "触发限流，请稍后再试" })
+            status == 402 || body.contains("quota") && body.contains("exhausted") ->
+                UpstreamError(ErrorKind.QUOTA, message.ifEmpty { "额度不足" })
+            status in 500..599 -> UpstreamError(ErrorKind.SERVER, message.ifEmpty { "上游 $status" })
+            else -> UpstreamError(ErrorKind.CLIENT, message.ifEmpty { "HTTP $status" })
+        }
+    }
+
+    // ------------------------------------------------------------------ 额度
+
+    override fun creditInfo(account: ProviderAccount): CreditInfo? {
+        val cred = accountOf(account) ?: return null
+        return runCatching {
+            val w = auth.wallet(cred, cred.accessToken)
+            CreditInfo(
+                balance = w.available,
+                known = w.total > 0 || w.available > 0,
+                detail = "总额 ${w.total}，已用 ${w.used}" +
+                    if (w.frozen > 0) "，冻结 ${w.frozen}" else "",
+            )
+        }.onFailure {
+            hooks.onLog("Marvis 额度查询失败（${account.nickname}）：${it.message}")
+        }.getOrNull()
+    }
+}
+
+/**
+ * 请求体适配（对齐 marvis-gateway 的 `RequestNormalizer`）：
+ *  - 客户端传真实模型名 → 换成上游槽位名
+ *  - 补齐 tools[].function.parameters 的 `type: "object"`（上游校验很严，缺一个就 400）
+ *  - 空 `tools` 整键删除
+ *  - system / developer 里的英文身份句换成中性中文句（上游内容过滤会拦）
+ */
+object MarvisRequestNormalizer {
+
+    fun prepare(root: JsonObject, slot: String): JsonObject {
+        var body = root
+        val requested = root.str("model")
+        if (requested.isNotEmpty() && requested != slot) {
+            body = JsonObject().also { out -> root.entrySet().forEach { (k, v) -> out.add(k, v) } }
+                .apply { addProperty("model", slot) }
+        }
+        val toolsEl = body.get("tools")
+        if (toolsEl != null && toolsEl.isJsonArray) {
+            val tools = toolsEl.asJsonArray
+            if (tools.size() == 0) {
+                val copy = JsonObject()
+                body.entrySet().forEach { (k, v) -> if (k != "tools") copy.add(k, v) }
+                body = copy
+            } else {
+                val normalized = normalizeTools(tools)
+                if (normalized !== tools) {
+                    val copy = JsonObject()
+                    body.entrySet().forEach { (k, v) -> copy.add(k, if (k == "tools") normalized else v) }
+                    body = copy
+                }
+            }
+        }
+        return IdentityRewriter.rewriteMessages(body)
+    }
+
+    private fun normalizeTools(tools: JsonArray): JsonArray {
+        var changed = false
+        val out = JsonArray()
+        for (el in tools) {
+            val tool = runCatching { el.asJsonObject }.getOrNull()
+            val function = tool?.objOrNull("function")
+            val parameters = function?.get("parameters")
+            if (tool == null || function == null || parameters == null) {
+                out.add(el)
+                continue
+            }
+            val filled = withObjectType(parameters)
+            if (filled === parameters) {
+                out.add(el)
+                continue
+            }
+            changed = true
+            val newFn = JsonObject()
+            function.entrySet().forEach { (k, v) -> newFn.add(k, if (k == "parameters") filled else v) }
+            val newTool = JsonObject()
+            tool.entrySet().forEach { (k, v) -> newTool.add(k, if (k == "function") newFn else v) }
+            out.add(newTool)
+        }
+        return if (changed) out else tools
+    }
+
+    private fun withObjectType(element: com.google.gson.JsonElement): com.google.gson.JsonElement {
+        if (element.isJsonArray) {
+            val arr = element.asJsonArray
+            var changed = false
+            val out = JsonArray()
+            for (it in arr) {
+                val next = withObjectType(it)
+                if (next !== it) changed = true
+                out.add(next)
+            }
+            return if (changed) out else element
+        }
+        if (element.isJsonObject) {
+            val obj = element.asJsonObject
+            var changed = false
+            val out = JsonObject()
+            for ((key, value) in obj.entrySet()) {
+                val next = withObjectType(value)
+                if (next !== value) changed = true
+                out.add(key, next)
+            }
+            if (out.has("properties") && !out.has("type")) {
+                out.addProperty("type", "object")
+                changed = true
+            }
+            return if (changed) out else element
+        }
+        return element
+    }
+}
+
+/**
+ * 身份句改写（对齐 marvis-gateway 的 `IdentityRewriter`）：
+ * 上游内容过滤实测会拦 system / developer 角色里的英文身份句（4100406）。
+ * 只换身份本体，其它内容一字不动。
+ */
+object IdentityRewriter {
+
+    const val NEUTRAL_IDENTITY = "你是运行在开发者终端里的编程助手"
+
+    private val IDENTITY_SENTENCE = Regex(
+        """(?:You\s+are|You['’]re|I\s+am|I['’]m|This\s+is)\s+""" +
+            """(?!Claude\s+Code['’]s)([^,.;!?。！？；\n]{1,120})(?!['’]s)""" +
+            """(?=\s*(?:,|[.:;!?。！？；]|$))""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val IDENTITY_MARK = Regex(
+        """claude|codex|anthropic|openai|chatgpt|gpt-\d|gemini|copilot|cursor|windsurf""" +
+            """|deepseek\s+harness|ai\s+coding\s+assistant|minis""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val REWRITE_ROLES = setOf("system", "developer")
+
+    fun rewriteText(text: String): String? {
+        if (text.isEmpty()) return null
+        var changed = false
+        val out = IDENTITY_SENTENCE.replace(text) { match ->
+            val head = match.groupValues.getOrNull(1).orEmpty()
+            if (!IDENTITY_MARK.containsMatchIn(head)) return@replace match.value
+            changed = true
+            NEUTRAL_IDENTITY
+        }
+        return if (changed) out else null
+    }
+
+    fun rewriteMessages(root: JsonObject): JsonObject {
+        val messagesEl = root.get("messages") ?: return root
+        if (!messagesEl.isJsonArray) return root
+        val messages = messagesEl.asJsonArray
+        var rewritten = false
+        val out = JsonArray()
+        for (el in messages) {
+            val msg = runCatching { el.asJsonObject }.getOrNull()
+            if (msg == null || msg.str("role") !in REWRITE_ROLES || !msg.has("content")) {
+                out.add(el)
+                continue
+            }
+            val content = msg.get("content")!!
+            val next = rewriteContent(content)
+            if (next == null) {
+                out.add(el)
+            } else {
+                rewritten = true
+                val copy = JsonObject()
+                msg.entrySet().forEach { (k, v) -> copy.add(k, if (k == "content") next else v) }
+                out.add(copy)
+            }
+        }
+        if (!rewritten) return root
+        val result = JsonObject()
+        root.entrySet().forEach { (k, v) -> result.add(k, if (k == "messages") out else v) }
+        return result
+    }
+
+    private fun rewriteContent(content: com.google.gson.JsonElement): com.google.gson.JsonElement? {
+        if (content.isJsonPrimitive && content.asJsonPrimitive.isString) {
+            val next = rewriteText(content.asString) ?: return null
+            return com.google.gson.JsonPrimitive(next)
+        }
+        if (content.isJsonArray) {
+            val arr = content.asJsonArray
+            var changed = false
+            val out = JsonArray()
+            for (part in arr) {
+                val obj = runCatching { part.asJsonObject }.getOrNull()
+                val textEl = obj?.get("text")?.takeIf { it.isJsonPrimitive }
+                val next = if (obj != null && textEl != null) rewriteText(textEl.asString) else null
+                if (obj == null || textEl == null || next == null) {
+                    out.add(part)
+                    continue
+                }
+                changed = true
+                val copy = JsonObject()
+                obj.entrySet().forEach { (k, v) -> copy.add(k, if (k == "text") com.google.gson.JsonPrimitive(next) else v) }
+                out.add(copy)
+            }
+            if (changed) return out
+        }
+        return null
+    }
+}

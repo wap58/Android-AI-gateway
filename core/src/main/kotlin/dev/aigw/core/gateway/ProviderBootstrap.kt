@@ -6,6 +6,8 @@ import dev.aigw.core.provider.codebuddy.CodeBuddyProvider
 import dev.aigw.core.provider.doubaowork.DoubaoWorkProvider
 import dev.aigw.core.provider.lingxi.LingxiProvider
 import dev.aigw.core.provider.loomy.LoomyProvider
+import dev.aigw.core.provider.marvis.MarvisConstants
+import dev.aigw.core.provider.marvis.MarvisProvider
 import dev.aigw.core.provider.autoclaw.AutoClawProvider
 import dev.aigw.core.provider.qoder.QoderProvider
 import dev.aigw.core.provider.raccoon.RaccoonProvider
@@ -89,6 +91,18 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
     // WPS 灵犀（lingxi.kdocs.cn）：登录态就是一个 wps_sid cookie，
     // 对话走「建会话 → 会话内 completions」，额度单位是智点。
     registry.register(LingxiProvider(nowMillis = { engine.now() }, onLog = engine.hooks.onLog))
+
+    // 腾讯 Marvis（马维斯）：QQ/微信 OAuth 登录，上游是 OpenAI 兼容 Chat Completions，
+    // 每次请求要现签 uskey（libqimei.so 出票）+ qimei36 设备指纹。
+    registry.register(
+        MarvisProvider(
+            nowMillis = { engine.now() },
+            hooks = engine.hooks,
+            loginTypeOf = {
+                MarvisConstants.LoginType.from(engine.providerSettings(MarvisConstants.ID).option("loginType", "qq"))
+            },
+        ),
+    )
 
     // 豆包工作（www.doubao.com 电脑版）：Cookie + deviceId，对话走 /chat/completion（SSE，提示词桥工具）
     registry.register(

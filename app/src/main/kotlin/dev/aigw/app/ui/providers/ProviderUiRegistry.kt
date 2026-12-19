@@ -11,6 +11,7 @@ import dev.aigw.app.ui.providers.lingxi.LingxiUi
 import dev.aigw.app.ui.providers.autoclaw.AutoClawUi
 import dev.aigw.app.ui.providers.qoder.QoderUi
 import dev.aigw.app.ui.providers.raccoon.RaccoonUi
+import dev.aigw.app.ui.providers.marvis.MarvisUi
 import dev.aigw.app.ui.providers.trae.TraeUi
 
 /**
@@ -30,6 +31,7 @@ object ProviderUiRegistry {
         RaccoonUi,
         LingxiUi,
         DoubaoWorkUi,
+        MarvisUi,
         QoderUi,
         AutoClawUi("autoclaw"),
     ).associateBy { it.id }
