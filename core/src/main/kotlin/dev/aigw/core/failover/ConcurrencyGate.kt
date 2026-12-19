@@ -81,11 +81,14 @@ class ConcurrencyGate(
         try {
             while (true) {
                 if (globalLimit <= 0 || tryIncrement(globalInFlight, globalLimit)) {
+                    // ★ 只有真的 maxGlobal>0 且数过 globalInFlight 的句柄，释放才该减它。
+                    //   maxGlobal<=0 时每轮都没加，旧 doRelease 却无条件减 → globalInFlight 漂成负数
+                    //   （2026-12-19 诊断实测 inFlightGlobal=-3）。
                     globalAcquired = globalLimit > 0
-                    if (accountLimit <= 0) return Handle(this, accountKey, false)
+                    if (accountLimit <= 0) return Handle(this, accountKey, false, globalAcquired)
                     val counter = accountInFlight.computeIfAbsent(accountKey) { AtomicInteger(0) }
                     while (true) {
-                        if (tryIncrement(counter, accountLimit)) return Handle(this, accountKey, true)
+                        if (tryIncrement(counter, accountLimit)) return Handle(this, accountKey, true, globalAcquired)
                         if (System.nanoTime() >= deadline) {
                             if (globalAcquired) globalInFlight.decrementAndGet()
                             return null
@@ -110,14 +113,14 @@ class ConcurrencyGate(
         }
     }
 
-    private fun doRelease(accountKey: String, accountTracked: Boolean) {
+    private fun doRelease(accountKey: String, accountTracked: Boolean, globalTracked: Boolean) {
+        if (globalTracked) globalInFlight.decrementAndGet()
         if (accountTracked) {
             // 只递减不摘除条目：归零后摘除会与新请求 computeIfAbsent 拿到的旧引用竞争，
             // 新请求可能 CAS 成功一个「已脱离 Map 的计数器」，随后另一请求又新建条目从 0 起步，
             // 同账号在途数瞬时超发。空 AtomicInteger 的内存占用可忽略，正确性优先。
             accountInFlight[accountKey]?.decrementAndGet()
         }
-        globalInFlight.decrementAndGet()
     }
 
     /** 当前在途数，用于状态展示。 */
@@ -142,6 +145,7 @@ class ConcurrencyGate(
         private val gate: ConcurrencyGate?,
         private val accountKey: String,
         private val accountTracked: Boolean,
+        private val globalTracked: Boolean = false,
     ) {
         private val released = AtomicBoolean(false)
 
@@ -149,13 +153,13 @@ class ConcurrencyGate(
         fun release(): Boolean {
             val g = gate ?: return false
             if (!released.compareAndSet(false, true)) return false
-            g.doRelease(accountKey, accountTracked)
+            g.doRelease(accountKey, accountTracked, globalTracked)
             return true
         }
 
         companion object {
             /** 闸门未启用时的空句柄：release 是无操作。 */
-            internal val DISABLED = Handle(null, "", false)
+            internal val DISABLED = Handle(null, "", false, false)
         }
     }
 
