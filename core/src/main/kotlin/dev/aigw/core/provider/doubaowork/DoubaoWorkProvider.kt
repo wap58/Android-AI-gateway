@@ -401,9 +401,16 @@ class DoubaoWorkProvider(
         }
     }
 
-    private fun abortSession(key: String) {
+    /**
+     * 放弃本轮占用；[invalidate] 为 true 时**连缓存一起删掉**。
+     *
+     * 复用失败（上游说会话不存在/报错）必须 invalidate：否则下轮还会拿着同一个
+     * 死 conversation_id 去要，永远失败（参考实现 `release(..., invalidate=not complete)`）。
+     */
+    private fun abortSession(key: String, invalidate: Boolean = false) {
         synchronized(sessionsLock) {
             sessionsActive.remove(key)
+            if (invalidate) sessions.remove(key)
         }
     }
 
@@ -464,6 +471,9 @@ class DoubaoWorkProvider(
         // 复用：只发新增的那截；否则发完整历史
         val promptMsgs = reused?.second ?: msgs
         val prompt = DoubaoWorkProtocol.renderPrompt(promptMsgs, toolInstr)
+        log(
+            "豆包工作对话 ${account.nickname.ifEmpty { account.uid }}：${if (reused != null) "复用会话 " + reused.first.conversationId.take(12) + "（只发新增 ${promptMsgs.size()} 条）" else "新建会话（全量 ${promptMsgs.size()} 条）"} / 模型 $modelKey / tools=${toolsArr?.size() ?: 0}",
+        )
 
         val payload = DoubaoWorkProtocol.buildPayload(
             prompt = prompt,
@@ -494,7 +504,7 @@ class DoubaoWorkProvider(
                 allowCompression = false,
             )
         } catch (e: Exception) {
-            if (reused != null) abortSession(sessionKey)
+            if (reused != null) abortSession(sessionKey, invalidate = true)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
 
@@ -502,14 +512,14 @@ class DoubaoWorkProvider(
             conn.responseCode
         } catch (e: Exception) {
             conn.disconnect()
-            if (reused != null) abortSession(sessionKey)
+            if (reused != null) abortSession(sessionKey, invalidate = true)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
         if (status !in 200..299) {
             val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
                 .getOrDefault("" to false)
             HttpSupport.release(conn, fullyRead)
-            if (reused != null) abortSession(sessionKey)
+            if (reused != null) abortSession(sessionKey, invalidate = true)
             return FailedChatCall(status, body.take(600))
         }
 
@@ -536,7 +546,7 @@ class DoubaoWorkProvider(
                 // 只有真正完成（end_type=3）的回答才当成可复用会话；被截断/出错的不能复用
                 val ok = transformer.completed
                 if (!ok) {
-                    abortSession(sessionKey)
+                    abortSession(sessionKey, invalidate = true)
                     return@save
                 }
                 // 下轮客户端会多带一条 assistant（本轮回答）→ 指纹要按「base + 这一条」存，
