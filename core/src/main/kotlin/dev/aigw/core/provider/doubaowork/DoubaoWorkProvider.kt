@@ -41,6 +41,7 @@ import java.io.InputStream
 class DoubaoWorkProvider(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val hooks: ProviderHooks = ProviderHooks(),
+    private val store: dev.aigw.core.store.KeyValueStore? = null,
 ) : Provider {
 
     private fun log(text: String) = hooks.onLog(text)
@@ -330,14 +331,43 @@ class DoubaoWorkProvider(
     }
     private val sessionsLock = Any()
 
-    /** 会话 key：账号 + 模型 + 这段对话的锚（第一条 user 消息）。 */
+    /**
+     * 会话 key：**账号 + 模型**（每个账号模型固定一条「主对话」）。
+     *
+     * ★ 2026-12-19 用户：不要再每问一句新建话题，直接固定用主对话。
+     *   旧实现把「第一条 user 消息」当锚 → 客户端改写首条消息（追加 system-reminder /
+     *   [Current time]）就换了 key → 每轮新建豆包话题 → 一堆「新对话」「工具调用协议说明」。
+     */
     private fun sessionKey(uid: String, modelKey: String, msgs: JsonArray): String {
-        val firstUser = msgs.firstOrNull { el ->
-            el.takeIf { it.isJsonObject }?.asJsonObject?.get("role")?.takeIf { it.isJsonPrimitive }?.asString == "user"
-        }?.toString().orEmpty()
-        val raw = uid + "\u0000" + modelKey + "\u0000" + firstUser
+        val raw = uid + "\u0000" + modelKey
         val d = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         return d.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 指纹用的文本：剥掉客户端随时改写的动态片段（system-reminder、时间戳、空回执）。
+     *
+     * Minis 会给历史里的 user 消息追加 `<system-reminder>…</system-reminder>` 与
+     * `[Current time: …]`，每轮都变；不剥掉的话历史指纹永远对不上 → 一直判成新话题。
+     */
+    private fun stableText(raw: String): String {
+        var t = raw
+        t = Regex("""(?s)<system-reminder>.*?</system-reminder>""").replace(t, "")
+        t = Regex("""\[Current time:[^\]]*\]""").replace(t, "")
+        return t.trim()
+    }
+
+    private fun stableMsg(el: com.google.gson.JsonElement): String {
+        val m = runCatching { el.asJsonObject }.getOrNull() ?: return el.toString()
+        val role = m.get("role")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        val c = m.get("content")
+        val s = when {
+            c == null || c.isJsonNull -> ""
+            c.isJsonPrimitive -> c.asString
+            else -> c.toString()
+        }
+        val calls = m.get("tool_calls")?.toString().orEmpty()
+        return role + "\u0000" + stableText(s) + "\u0000" + calls
     }
 
     /**
@@ -352,7 +382,7 @@ class DoubaoWorkProvider(
             val m = runCatching { msgs.get(i).asJsonObject }.getOrNull()
             val role = m?.get("role")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
             if (role == "system" || role == "developer") continue
-            d.update(msgs.get(i).toString().toByteArray(Charsets.UTF_8))
+            d.update(stableMsg(msgs.get(i)).toByteArray(Charsets.UTF_8))
             d.update(0)
         }
         return d.digest().joinToString("") { "%02x".format(it) }
@@ -365,6 +395,7 @@ class DoubaoWorkProvider(
     private fun reserveSession(
         key: String, uid: String, modelKey: String, msgs: JsonArray,
     ): Pair<NativeSession, JsonArray>? {
+        sessionsLoaded
         synchronized(sessionsLock) {
             if (key in sessionsActive) return null
             val s = sessions[key] ?: return null
@@ -374,9 +405,24 @@ class DoubaoWorkProvider(
                 sessions.remove(key)
                 return null
             }
-            if (msgs.size() <= s.count) return null
-            if (historyHash(msgs, s.count) != s.historyHash) return null
             sessionsActive.add(key)
+            if (msgs.size() <= s.count || historyHash(msgs, s.count) != s.historyHash) {
+                // 指纹对不上（客户端改写了历史）：**仍然沿用同一个豆包主对话**，但只补发
+                // 最后一条 assistant 之后的内容（把全量历史再塞一遍会让模型看到重复对话）。
+                var k = msgs.size() - 1
+                while (k >= 0) {
+                    val r = runCatching { msgs.get(k).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
+                    if (r == "assistant") break
+                    k--
+                }
+                val tailOnly = JsonArray()
+                for (j in (k + 1) until msgs.size()) tailOnly.add(msgs.get(j))
+                if (tailOnly.size() == 0) {
+                    sessionsActive.remove(key)
+                    return null
+                }
+                return s to tailOnly
+            }
             // 新增部分开头的 assistant（服务端自己刚回的，上游会话里已经有了）跳过，
             // 只把真正的新输入发上去（否则会把上轮回复再喂一遍，挤乱上下文）。
             var i = s.count
@@ -398,7 +444,60 @@ class DoubaoWorkProvider(
         synchronized(sessionsLock) {
             sessionsActive.remove(key)
             sessions[key] = s
+            persistSessions()
         }
+    }
+
+    /** 把会话表落到 store（重启 App 后还能接着用同一条豆包主对话，不再每次启动新开话题）。 */
+    private fun persistSessions() {
+        val st = store ?: return
+        runCatching {
+            val arr = com.google.gson.JsonArray()
+            for ((k, v) in sessions) {
+                arr.add(com.google.gson.JsonObject().apply {
+                    addProperty("key", k)
+                    addProperty("uid", v.accountUid)
+                    addProperty("modelKey", v.modelKey)
+                    addProperty("count", v.count)
+                    addProperty("historyHash", v.historyHash)
+                    addProperty("conversationId", v.conversationId)
+                    addProperty("sectionId", v.sectionId)
+                    addProperty("expiresAt", v.expiresAt)
+                })
+            }
+            st.write(SESSIONS_KEY, arr.toString())
+        }
+    }
+
+    /** 启动时从 store 读回未过期的会话。 */
+    private fun loadSessions() {
+        val st = store ?: return
+        val raw = st.read(SESSIONS_KEY).orEmpty()
+        if (raw.isEmpty()) return
+        runCatching {
+            val arr = JsonParser.parseString(raw).asJsonArray
+            val now = nowMillis()
+            for (el in arr) {
+                val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val key = o.get("key")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                if (key.isEmpty()) continue
+                val s = NativeSession(
+                    accountUid = o.get("uid")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    modelKey = o.get("modelKey")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    count = o.get("count")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0,
+                    historyHash = o.get("historyHash")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    conversationId = o.get("conversationId")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    sectionId = o.get("sectionId")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
+                    expiresAt = o.get("expiresAt")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
+                )
+                if (s.expiresAt > now && s.conversationId.isNotEmpty()) sessions[key] = s
+            }
+        }
+    }
+
+    private val sessionsLoaded: Boolean by lazy {
+        loadSessions()
+        true
     }
 
     /**
@@ -410,7 +509,10 @@ class DoubaoWorkProvider(
     private fun abortSession(key: String, invalidate: Boolean = false) {
         synchronized(sessionsLock) {
             sessionsActive.remove(key)
-            if (invalidate) sessions.remove(key)
+            if (invalidate) {
+                sessions.remove(key)
+                persistSessions()
+            }
         }
     }
 
@@ -504,7 +606,7 @@ class DoubaoWorkProvider(
                 allowCompression = false,
             )
         } catch (e: Exception) {
-            if (reused != null) abortSession(sessionKey, invalidate = true)
+            if (reused != null) abortSession(sessionKey)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
 
@@ -512,14 +614,18 @@ class DoubaoWorkProvider(
             conn.responseCode
         } catch (e: Exception) {
             conn.disconnect()
-            if (reused != null) abortSession(sessionKey, invalidate = true)
+            if (reused != null) abortSession(sessionKey)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
         if (status !in 200..299) {
             val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
                 .getOrDefault("" to false)
             HttpSupport.release(conn, fullyRead)
-            if (reused != null) abortSession(sessionKey, invalidate = true)
+            // 瞬时 5xx/429 不作废主对话；只有上游明确说会话没了（400/404/710012001 等）才作废
+            if (reused != null) {
+                val dead = status == 400 || status == 404 || body.contains("710012001") || body.contains("conversation")
+                abortSession(sessionKey, invalidate = dead)
+            }
             return FailedChatCall(status, body.take(600))
         }
 
@@ -542,7 +648,11 @@ class DoubaoWorkProvider(
             transformer.onFinished = save@{
                 if (!savedDone.compareAndSet(false, true)) return@save
                 val cid = transformer.conversationId
-                if (cid.isEmpty()) return@save
+                if (cid.isEmpty()) {
+                    // ★ 泄漏点：以前直接 return，占用的 sessionsActive 永不清 → 之后每轮都判「忙/新建」
+                    abortSession(sessionKey)
+                    return@save
+                }
                 // 只有真正完成（end_type=3）的回答才当成可复用会话；被截断/出错的不能复用
                 val ok = transformer.completed
                 if (!ok) {
@@ -563,6 +673,12 @@ class DoubaoWorkProvider(
                         expiresAt = nowMillis() + SESSION_TTL_MS,
                     ),
                 )
+            }
+        }
+        transformer.onFinished = (transformer.onFinished ?: {}).let { prev ->
+            {
+                prev()
+                log("豆包工作流诊断（${account.nickname}）：${transformer.diagnostics()}")
             }
         }
         val stream = transformer.start()
@@ -773,6 +889,9 @@ class DoubaoWorkProvider(
         const val ID = "doubaowork"
         /** 原生会话缓存 TTL（对照参考实现 native_sessions ttl=1800s）。 */
         private const val SESSION_TTL_MS = 30 * 60 * 1000L
+
+        /** 会话表落盘的键（跨重启保留主对话）。 */
+        private const val SESSIONS_KEY = "doubaowork/native_sessions"
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 300_000
         private const val MODEL_TTL_MS = 30 * 60 * 1000L

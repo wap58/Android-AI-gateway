@@ -159,12 +159,42 @@ internal class DoubaoWorkSseTransformer(
         }
     }
 
+    /** 诊断：收到的事件名计数（最近 200 个），排查「上游零内容」用。 */
+    internal val eventLog = java.util.concurrent.ConcurrentLinkedDeque<String>()
+    private fun noteEvent(name: String, len: Int) {
+        eventLog.addLast("$name($len)")
+        while (eventLog.size > 200) eventLog.pollFirst()
+    }
+
+    /** 诊断：最近一次 FULL_MSG_NOTIFY 的 message 摘要。 */
+    @Volatile
+    private var lastFullMsgSummary: String = ""
+
+    /** 诊断串（只读）。 */
+    fun diagnostics(): String = "events=" + eventLog.toList().takeLast(30).joinToString(",") +
+        " collected=" + collected.length + " buffered=" + buffered.length + " reasoning=" + collectedReasoning.length
+
     private fun handleEvent(eventName: String, raw: String, parser: DoubaoWorkProtocol.TextParser) {
         if (closed || sawError) return
+        noteEvent(eventName, raw.length)
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed == "{}" || trimmed == "[DONE]") return
         val o = runCatching { JsonParser.parseString(trimmed).asJsonObject }.getOrNull() ?: return
         if (eventName.isNotEmpty()) o.addProperty("_event", eventName)
+        if (eventName == "FULL_MSG_NOTIFY") {
+            val msg = o.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+            val cb = msg?.get("content_block")?.takeIf { it.isJsonArray }?.asJsonArray
+            val types = cb?.mapNotNull { e ->
+                e.takeIf { it.isJsonObject }?.asJsonObject?.get("block_type")?.takeIf { it.isJsonPrimitive }?.asString
+            }?.joinToString("|").orEmpty()
+            fun f(k: String): String = runCatching {
+                msg?.get(k)?.takeIf { !it.isJsonNull }?.toString()?.take(60).orEmpty()
+            }.getOrDefault("")
+            lastFullMsgSummary = "keys=" + msg?.keySet()?.take(24) + " blockTypes=$types" +
+                " status=" + f("status") + " user_type=" + f("user_type") +
+                " cg=" + f("content_generation_status") +
+                " err=" + f("error") + f("error_msg") + f("error_message")
+        }
         // ★ 2026-12-19：上游在事件里带 `ack_client_meta.{conversation_id,section_id}`，
         //   这是「原生会话复用」的钥匙（不记下来每轮都会新建话题 → 上一句就忘）。
         o.get("ack_client_meta")?.takeIf { it.isJsonObject }?.asJsonObject?.let { ack ->

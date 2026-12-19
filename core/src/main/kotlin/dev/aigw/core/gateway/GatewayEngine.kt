@@ -420,6 +420,16 @@ class GatewayEngine(
         )
     }
 
+    /** 被用户手动删掉的豆包工作账号 uid（同步时跳过）。 */
+    private val doubaoWorkSuppressed: MutableSet<String> by lazy {
+        val raw = store.read(DOUBAO_SUPPRESSED_KEY).orEmpty()
+        runCatching {
+            JsonParser.parseString(raw).asJsonArray.mapNotNull {
+                it.takeIf { e -> e.isJsonPrimitive }?.asString
+            }.toMutableSet()
+        }.getOrDefault(mutableSetOf())
+    }
+
     init {
         if (registerBuiltins) registerBuiltinProviders(this)
         reloadCustomProviders()
@@ -1037,16 +1047,6 @@ class GatewayEngine(
             suppressDoubaoWork(uid)
         }
         return removed
-    }
-
-    /** 被用户手动删掉的豆包工作账号 uid（同步时跳过）。 */
-    private val doubaoWorkSuppressed: MutableSet<String> by lazy {
-        val raw = store.read(DOUBAO_SUPPRESSED_KEY).orEmpty()
-        runCatching {
-            JsonParser.parseString(raw).asJsonArray.mapNotNull {
-                it.takeIf { e -> e.isJsonPrimitive }?.asString
-            }.toMutableSet()
-        }.getOrDefault(mutableSetOf())
     }
 
     /** 诊断：当前被记为「用户手动删掉、同步不复活」的豆包工作 uid 列表。 */

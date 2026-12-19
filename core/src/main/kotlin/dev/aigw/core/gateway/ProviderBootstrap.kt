@@ -92,7 +92,7 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
 
     // 豆包工作（www.doubao.com 电脑版）：Cookie + deviceId，对话走 /chat/completion（SSE，提示词桥工具）
     registry.register(
-        DoubaoWorkProvider(nowMillis = { engine.now() }, hooks = engine.hooks),
+        DoubaoWorkProvider(nowMillis = { engine.now() }, hooks = engine.hooks, store = engine.store()),
     )
 
 }
