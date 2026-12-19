@@ -34,6 +34,10 @@ class DoubaoWorkSseTest {
         // 读完流必须能在上游「不关连接」的前提下自然结束
         val out = stream.bufferedReader().readText()
         assertTrue(out.contains("你好"), "应含正文：$out")
+        // ★ 竞态：pump finally 里先 close(pipeOut) 再 onClose —— 读端读到 EOF 时
+        //   onClose 可能还差一微秒没执行完（偶发 failed）。最多等 2 秒。
+        val deadline = System.currentTimeMillis() + 2000
+        while (!closed && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertTrue(closed, "pump 必须收尾（onClose 才会释放并发许可）")
     }
 

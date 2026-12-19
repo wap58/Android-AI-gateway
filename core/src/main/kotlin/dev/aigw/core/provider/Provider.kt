@@ -107,6 +107,16 @@ interface Provider {
 
     val capabilities: Set<ProviderCapability> get() = emptySet()
 
+    /**
+     * 对话功能是否被用户关掉（如豆包工作的「对话反代」开关，默认关）。
+     *
+     * 关掉时：**不出现在模型列表、不参与路由选号**（请求会报「该供应商未开启对话」），
+     * 但额度查询、签到这些非对话能力照常工作。
+     *
+     * 默认 `true`：其它供应商不受影响。
+     */
+    fun chatEnabled(): Boolean = true
+
     /** 模型目录；无账号或拉取失败时返回空列表。 */
     fun listModels(account: ProviderAccount?): ProviderModelCatalogView
 

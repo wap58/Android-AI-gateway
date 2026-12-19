@@ -276,6 +276,10 @@ internal class DoubaoWorkSseTransformer(
                 }
                 emitToolCalls(arr)
             }
+            // ★ 诊断：带 tools 但模型没回信封时，把原文摘要写进事件日志（排查「只会聊天不调工具」）
+            if (!sawToolCall) {
+                noteEvent("NO_ENVELOPE:" + raw.take(160).replace("\n", " "), raw.length)
+            }
             // 信封外还有正文
             val visible = if (sawToolCall) parsed.text else raw
             if (visible.isNotEmpty()) {

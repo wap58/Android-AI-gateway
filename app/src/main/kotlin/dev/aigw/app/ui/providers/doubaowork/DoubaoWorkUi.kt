@@ -11,6 +11,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -19,12 +20,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.google.gson.JsonObject
 import dev.aigw.app.ui.ChoiceChip
 import dev.aigw.app.ui.SectionCard
 import dev.aigw.app.ui.SectionLabel
 import dev.aigw.app.ui.providers.ProviderUi
+import dev.aigw.core.gateway.ProviderSettings
 import dev.aigw.app.ui.providers.ProviderUiActions
 import dev.aigw.core.pool.AccountStatus
 
@@ -53,6 +56,45 @@ object DoubaoWorkUi : ProviderUi {
     private const val LOGIN_URL = "https://www.doubao.com/chat/"
     private const val COOKIE_HOST = "www.doubao.com"
     private const val COOKIE_NAME = "sessionid"
+
+    /** 设置里的 option 键：对话反代开关（"1" 开 / 其它值或缺失 = 关）。默认关。 */
+    const val OPTION_CHAT_ENABLED = "chatEnabled"
+
+    @Composable
+    override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
+        val chatOn = settings.options[OPTION_CHAT_ENABLED] == "1"
+        SectionCard(enterIndex = 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "对话反代",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (chatOn) "已开启：模型列表会出现豆包工作模型，可发起对话（反代质量不稳定）"
+                        else "已关闭（默认）：模型列表不出现豆包模型；签到与额度查询照常可用",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = chatOn,
+                    onCheckedChange = { on ->
+                        onUpdate(
+                            settings.copy(
+                                options = settings.options + (OPTION_CHAT_ENABLED to if (on) "1" else "0"),
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
 
     @Composable
     override fun LoginEntry(accounts: List<AccountStatus>, actions: ProviderUiActions) {
@@ -112,7 +154,7 @@ object DoubaoWorkUi : ProviderUi {
                 }
             }
             Text(
-                text = "对话走官方网页接口；签到复用任务中心那套官方活动页脚本（打开页面自动完成）。",
+                text = "签到与额度查询独立可用；对话需在下方「对话反代」开关打开后才会启用。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

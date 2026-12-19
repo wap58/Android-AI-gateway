@@ -536,8 +536,22 @@ class GatewayHttpServer(
             log("请求改写生效：model=$requestedModel → $effectiveModel")
         }
 
-        val primaryRoute = engine.resolveRoute(effectiveModel)
-            ?: return errorResponse(400, "invalid_request", "缺少 model 参数")
+        val primaryRoute = engine.resolveRoute(effectiveModel) ?: run {
+            // ★ 明确区分「没给 model」与「该供应商的对话反代被用户在设置里关掉了」：
+            //   后者以前落到「缺少 model 参数」，用户完全看不懂。
+            val prefix = effectiveModel.substringBefore('/', "").trim().lowercase()
+            val prov = engine.registry.all().firstOrNull {
+                it.id == prefix || (prefix.isNotEmpty() && prefix.startsWith(it.id))
+            }
+            if (prov != null && !prov.chatEnabled()) {
+                return errorResponse(
+                    400, "chat_disabled",
+                    "${prov.displayName} 的对话反代已关闭（供应商详情页 → 对话反代 开关）。" +
+                        "签到与额度查询照常可用。",
+                )
+            }
+            return errorResponse(400, "invalid_request", "缺少 model 参数")
+        }
 
         val startedAt = System.currentTimeMillis()
         // 最后一次上游响应的 HTTP 状态：成功/上游失败填 call.status，网络层失败填 0，

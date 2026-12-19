@@ -42,6 +42,8 @@ class DoubaoWorkProvider(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val hooks: ProviderHooks = ProviderHooks(),
     private val store: dev.aigw.core.store.KeyValueStore? = null,
+    /** 对话反代开关（默认关）：由供应商设置的 option `chatEnabled` 提供。 */
+    private val chatEnabledProvider: () -> Boolean = { false },
 ) : Provider {
 
     private fun log(text: String) = hooks.onLog(text)
@@ -49,6 +51,15 @@ class DoubaoWorkProvider(
     override val id: String = ID
     override val displayName: String = "豆包工作"
     override val authKind: AuthKind = AuthKind.NONE
+
+    /**
+     * ★ 对话反代开关（2026-12-19 用户要求）：
+     *   豆包工作当前反代质量不稳定（工具调用常失败、偶发超长等待），默认**关闭**：
+     *   关闭时模型列表不出现豆包模型、对话请求也不会路由过来；
+     *   但额度查询与签到照常（那两条是独立实现，与对话无关）。
+     *   用户在供应商详情页打开开关后才启用对话。
+     */
+    override fun chatEnabled(): Boolean = chatEnabledProvider()
 
     /**
      * 额度查询 + 每日签到（签到通过宿主 WebView 打开官方活动页完成，

@@ -1908,7 +1908,11 @@ class GatewayEngine(
      * 否则刷新按钮会命中缓存、远端已下架的模型仍滞留），保证本次真正重打上游。
      */
     fun modelsStreaming(forceRefresh: Boolean = false, onChunk: (ProviderModelsChunk) -> Unit): ModelsCatalog {
-        val enabledProviders = registry.all().filter { providerSettings(it.id).enabled }
+        // 对话被关掉的供应商（如豆包工作默认关闭对话反代）不出模型：
+        // 模型列表里出现它、选了又调不通，比干脆不列更糟。
+        val enabledProviders = registry.all().filter {
+            providerSettings(it.id).enabled && it.chatEnabled()
+        }
         if (enabledProviders.isEmpty()) return ModelsCatalog(emptyList())
 
         // 刷新按钮要求忽略 TTL 缓存：在提交拉取任务前失效，保证任务里拿到的是新鲜上游结果
@@ -2176,6 +2180,9 @@ class GatewayEngine(
             val rawPrefix = model.substring(0, slash).trim()
             val subModel = model.substring(slash + 1).trim()
             val normalized = normalizeProviderPrefix(rawPrefix)
+            // 对话被关掉的供应商（如豆包工作默认关闭对话反代）不走路由：
+            // 返回 null，由调用方给出明确提示，而不是把模型名改送到别家。
+            if (normalized != null && registry.get(normalized)?.chatEnabled() == false) return null
             if (normalized != null && registry.get(normalized) != null) {
                 // 区域型前缀（如 codebuddy-cn/glm-5.2）：路由到该供应商并把区域约束带上，
                 // 选号只在该区域的账号中进行
@@ -2188,6 +2195,10 @@ class GatewayEngine(
         // 无前缀或前缀未识别：按模型名特征推导
         val inferred = inferProviderByModel(model)
         if (inferred != null && registry.get(inferred) != null) {
+            // 推导出的是「对话被关掉」的供应商（如豆包工作默认关闭对话反代）：
+            // 直接返回 null（调用方会给出「对话反代已关闭」的明确提示），
+            // 不要把该模型名改送到别家去。
+            if (!registry.get(inferred)!!.chatEnabled()) return null
             if (isDispatchable(inferred)) {
                 return Route(inferred, model)
             }
@@ -2221,6 +2232,8 @@ class GatewayEngine(
     /** 该供应商是否「可调度」：已启用且池里有账号。 */
     private fun isDispatchable(providerId: String): Boolean {
         if (!providerSettings(providerId).enabled) return false
+        // 对话被关掉的供应商不参与路由（签到/额度不受影响，仍照常调度）
+        if (registry.get(providerId)?.chatEnabled() == false) return false
         return pool.size(providerId) > 0
     }
 

@@ -92,7 +92,13 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
 
     // 豆包工作（www.doubao.com 电脑版）：Cookie + deviceId，对话走 /chat/completion（SSE，提示词桥工具）
     registry.register(
-        DoubaoWorkProvider(nowMillis = { engine.now() }, hooks = engine.hooks, store = engine.store()),
+        DoubaoWorkProvider(
+            nowMillis = { engine.now() },
+            hooks = engine.hooks,
+            store = engine.store(),
+            // 对话反代开关（默认关）：设置里 option "chatEnabled" = "1" 才算开
+            chatEnabledProvider = { engine.providerSettings(DoubaoWorkProvider.ID).option("chatEnabled", "0") == "1" },
+        ),
     )
 
 }
