@@ -271,6 +271,15 @@ class GatewayHttpServer(
      */
     private fun dbgDoubao(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         if (!isLocalhost(session)) return json(403, "{}")
+        // /v1/dbg/doubao?chat=1|0 → 切「对话反代」开关（等同详情页那个 switch）
+        session.parms["chat"]?.let { v ->
+            val cur = engine.providerSettings(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
+            engine.updateProviderSettings(
+                dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID,
+                cur.copy(options = cur.options + ("chatEnabled" to if (v == "1") "1" else "0")),
+            )
+            return json(200, """{"ok":true,"chatEnabled":"$v"}""")
+        }
         // /v1/dbg/doubao?reset=1[&uid=xxx] → 重置豆包主对话（清会话缓存，下一轮新建话题）
         if (session.parms["reset"] == "1") {
             val uid = session.parms["uid"].orEmpty()

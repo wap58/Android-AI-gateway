@@ -106,6 +106,22 @@ class DoubaoWorkProtocolTest {
         assertEquals("person-deepseek-v4-1-flash-261017", opt.getAsJsonObject("model_config").get("model_item_key").asString)
         assertEquals("4", opt.getAsJsonObject("model_config").get("reasoning_effort").asString)
         assertEquals("300k_230", opt.getAsJsonObject("model_config").getAsJsonObject("model_extra_params").get("memory_profile").asString)
+        // ★ 2026-12-19：普通对话绝不带 general_task_param / agent_task_param（否则豆包进入云端沙箱任务模式）
+        assertTrue(!opt.has("general_task_param"), "普通对话不能带 general_task_param")
+        assertTrue(!opt.getAsJsonObject("conversation_init_ext").has("agent_task_param"), "不要 agent_task_param")
+        assertTrue(!p.getAsJsonObject("ext").has("general_task_param"), "ext 也不要 general_task_param")
+        assertEquals(2, opt.get("conversation_mode").asInt, "普通对话 conversation_mode=2")
+        assertEquals("2", opt.getAsJsonObject("aggregate_params").get("conversation_mode").asString)
+    }
+
+    @Test
+    fun `taskMode 才带 general_task_param`() {
+        val p = DoubaoWorkProtocol.buildPayload(
+            prompt = "hi", modelKey = "m", reasoningEffort = 4, botId = "b1",
+            deviceId = "d1", deviceName = "DOUBAO-LINUX", appId = "a1", workspace = "/w",
+            taskMode = true,
+        )
+        assertTrue(p.getAsJsonObject("option").has("general_task_param"))
     }
 
     @Test

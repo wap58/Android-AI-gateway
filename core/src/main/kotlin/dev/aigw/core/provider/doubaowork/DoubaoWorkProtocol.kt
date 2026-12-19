@@ -330,6 +330,12 @@ internal object DoubaoWorkProtocol {
         /** 复用已有原生会话：传上游上次回的 conversation_id / section_id，needCreate=false。 */
         conversationId: String = "",
         sectionId: String = "",
+        /**
+         * ★ 2026-12-19：普通对话必须为 false。对照 Agent2Providers prompt.rs：
+         *   「普通对话不附带 general_task_param，避免豆包启动云端沙箱任务并挂起心跳 60 秒导致 504 超时」
+         *   用户实测：带 general_task_param 时豆包进入「工作/任务」模式，「已处理 15 分 28 秒」。
+         */
+        taskMode: Boolean = false,
     ): JsonObject {
         val needCreate = conversationId.isEmpty()
         val localMessageId = java.util.UUID.randomUUID().toString()
@@ -422,7 +428,7 @@ internal object DoubaoWorkProtocol {
                 addProperty("need_ack_conversation", true)
             })
             add("conversation_init_ext", JsonObject().apply {
-                addProperty("agent_task_param", taskJson)
+                if (taskMode) addProperty("agent_task_param", taskJson)
                 addProperty("model_item_key", modelKey)
                 addProperty("reasoning_effort", reasoningEffort.toString())
                 addProperty("mode_id", "3")
@@ -438,7 +444,8 @@ internal object DoubaoWorkProtocol {
             addProperty("support_lazy_fetch_stream", true)
             addProperty("is_ai_playground", false)
             addProperty("is_old_user", true)
-            add("general_task_param", generalTaskParam)
+            if (taskMode) add("general_task_param", generalTaskParam)
+            if (!taskMode) addProperty("conversation_mode", 2)
             add("recovery_option", JsonObject().apply {
                 addProperty("is_recovery", false)
                 addProperty("req_create_time_sec", System.currentTimeMillis() / 1000)
@@ -452,7 +459,7 @@ internal object DoubaoWorkProtocol {
                 addProperty("mention_skill_list", "[]")
                 addProperty("mention_plugin_list", "[]")
                 addProperty("mention_ext", "[{}]")
-                addProperty("conversation_mode", "")
+                addProperty("conversation_mode", if (taskMode) "" else "2")
                 addProperty("mode_id", "3")
                 addProperty("model_item_key", modelKey)
                 addProperty("agent_mode", "1")
@@ -479,7 +486,7 @@ internal object DoubaoWorkProtocol {
             add("option", option)
             add("user_context", JsonArray())
             add("ext", JsonObject().apply {
-                addProperty("general_task_param", generalJson)
+                if (taskMode) addProperty("general_task_param", generalJson)
                 addProperty("use_deep_think", "10001")
                 addProperty("agent_mode", "1")
                 addProperty("conversation_init_option", "{\"project_id\":\"\",\"need_ack_conversation\":true}")
