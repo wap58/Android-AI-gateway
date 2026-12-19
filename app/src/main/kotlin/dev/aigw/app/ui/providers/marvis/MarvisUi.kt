@@ -18,6 +18,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import dev.aigw.app.ui.SectionCard
 import dev.aigw.app.ui.SectionLabel
@@ -29,12 +31,10 @@ import dev.aigw.core.provider.marvis.MarvisConstants
 /**
  * 腾讯 Marvis（马维斯）供应商界面。
  *
- * 登录**只走应用内 WebView**（[ProviderUiActions.onInAppLogin]）：
- * 上游回调地址是 `yybadaccess.3g.qq.com/marvis_client_login/marvis_oauth` 这个外网地址，
- * 不是本机回环端口 —— 「系统浏览器登录」那条路会直接报「该供应商不支持浏览器登录」。
- * WebView 按该回调前缀拦截取 code。
- *
- * 登录方式（QQ / 微信）只在这一张卡片里选一次；不在设置区重复放。
+ * 登录：
+ * - 应用内 WebView（onInAppLogin）：微信扫码通常可用；QQ 授权页在 WebView 里会被
+ *   腾讯判「环境异常，禁止登录」——所以另给「复制授权链接 / 浏览器打开」
+ * - 系统浏览器打开授权链接 → 登录完成 → 复制地址栏的 marvis_oauth?...&code=… → 粘贴导入
  */
 object MarvisUi : ProviderUi {
 
@@ -59,6 +59,7 @@ object MarvisUi : ProviderUi {
 
     @Composable
     override fun LoginEntry(accounts: List<AccountStatus>, actions: ProviderUiActions) {
+        val clipboard = LocalClipboardManager.current
         val loginType = actions.providerOptionOf(id, OPTION_LOGIN_TYPE, LOGIN_QQ)
         val label = if (loginType == LOGIN_WECHAT) "微信" else "QQ"
         var raw by remember { mutableStateOf("") }
@@ -78,7 +79,7 @@ object MarvisUi : ProviderUi {
                     ) { Text(if (loginType == LOGIN_WECHAT) "● 微信" else "微信") }
                 }
                 Text(
-                    text = "选 QQ 或微信后点下面的按钮，在弹出的页面里扫码/授权。登录完成后自动添加账号。",
+                    text = "先选 QQ 或微信。应用内登录在弹窗里扫码/授权；QQ 若提示「环境异常，禁止登录」，改点「复制授权链接」，用手机浏览器或另一台设备打开完成授权，再把地址栏链接粘贴到下面导入。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -86,7 +87,21 @@ object MarvisUi : ProviderUi {
                     onClick = { actions.onInAppLogin(id, "") },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (accounts.isEmpty()) "$label 登录" else "$label 登录新账号")
+                    Text("$label 登录（应用内）")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            actions.onLoginUrl(id, "") { url -> clipboard.setText(AnnotatedString(url)) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("复制授权链接") }
+                    OutlinedButton(
+                        onClick = {
+                            actions.onLoginUrl(id, "") { url -> actions.onOpenUrl(url) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("浏览器打开") }
                 }
                 OutlinedButton(
                     onClick = { expanded = !expanded },

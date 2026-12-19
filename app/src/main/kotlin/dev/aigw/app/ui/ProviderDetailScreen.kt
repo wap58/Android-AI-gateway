@@ -192,6 +192,9 @@ fun ProviderDetailScreen(
                 cookieLoginLauncher.launch(intent)
             },
             onImport = { id, raw -> viewModel.importCredentials(id, raw) },
+            onLoginUrl = { id, region, onUrl ->
+                viewModel.inAppLoginTarget(id, region) { target -> onUrl(target.loginUrl) }
+            },
             onAddCustomAccount = { id, nickname, apiKey, models -> viewModel.addCustomAccount(id, nickname, apiKey, models) },
             onRenameAccount = { id, uid, nickname -> viewModel.renameAccount(id, uid, nickname) },
             onUpdateCustomAccountKey = { id, uid, key -> viewModel.updateCustomAccountKey(id, uid, key) },

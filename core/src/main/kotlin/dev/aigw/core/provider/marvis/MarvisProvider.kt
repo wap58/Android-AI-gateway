@@ -70,9 +70,9 @@ class MarvisProvider(
             ?: throw IllegalStateException("回调链接缺少授权码（code）")
         val state = MarvisAuth.stateOf(callbackUrl)
         val pendingPair = synchronized(pending) {
-            val keys = pending.keys.toList()
-            val picked = if (state != null && pending.containsKey(state)) state else keys.lastOrNull()
-            if (picked == null) null else picked to pending.remove(picked)!!
+            val byState = state?.let { st -> pending.entries.firstOrNull { it.key == st || it.value.first == st } }
+            val picked = byState ?: pending.entries.lastOrNull()
+            if (picked == null) null else picked.key to pending.remove(picked.key)!!
         }
         val pair = pendingPair
             ?: throw IllegalStateException("登录会话已失效（未找到本次登录的设备标识），请重新点击登录")

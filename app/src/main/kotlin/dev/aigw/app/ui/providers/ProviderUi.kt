@@ -67,6 +67,8 @@ class ProviderUiActions(
 
     /** 粘贴凭证 JSON 导入。 */
     val onImport: (providerId: String, raw: String) -> Unit = { _, _ -> },
+    /** 取本次登录的授权页地址（不弹窗）。给「复制授权链接 / 用外部浏览器打开」用。 */
+    val onLoginUrl: (providerId: String, region: String, onUrl: (String) -> Unit) -> Unit = { _, _, _ -> },
     /** 刷新额度；uid 为空表示刷新该供应商全部账号。 */
     val onRefreshCredits: (providerId: String, uid: String?) -> Unit = { _, _ -> },
     /** 执行供应商专属动作（签到、兑换码等）。 */
