@@ -4,18 +4,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import dev.aigw.app.ui.SectionCard
 import dev.aigw.app.ui.SectionLabel
@@ -27,8 +29,12 @@ import dev.aigw.core.provider.marvis.MarvisConstants
 /**
  * 腾讯 Marvis（马维斯）供应商界面。
  *
- * 登录：QQ / 微信 OAuth（系统浏览器或应用内 WebView 截 marvis_oauth 回调），
- * 登录拿到 openid + access_token，随后 uskey 每次请求现签。
+ * 登录**只走应用内 WebView**（[ProviderUiActions.onInAppLogin]）：
+ * 上游回调地址是 `yybadaccess.3g.qq.com/marvis_client_login/marvis_oauth` 这个外网地址，
+ * 不是本机回环端口 —— 「系统浏览器登录」那条路会直接报「该供应商不支持浏览器登录」。
+ * WebView 按该回调前缀拦截取 code。
+ *
+ * 登录方式（QQ / 微信）只在这一张卡片里选一次；不在设置区重复放。
  */
 object MarvisUi : ProviderUi {
 
@@ -55,43 +61,65 @@ object MarvisUi : ProviderUi {
     override fun LoginEntry(accounts: List<AccountStatus>, actions: ProviderUiActions) {
         val loginType = actions.providerOptionOf(id, OPTION_LOGIN_TYPE, LOGIN_QQ)
         val label = if (loginType == LOGIN_WECHAT) "微信" else "QQ"
+        var raw by remember { mutableStateOf("") }
+        var expanded by remember { mutableStateOf(false) }
 
-        SectionCard {
-            SectionLabel("登录 Marvis 马维斯")
-            Text(
-                text = "点下面的按钮，在弹出的页面里用 $label 扫码/授权登录。登录完成后返回本页即可自动添加账号。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { actions.onUpdateProviderOption(id, OPTION_LOGIN_TYPE, LOGIN_QQ) },
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (loginType == LOGIN_QQ) "● QQ" else "QQ") }
-                OutlinedButton(
-                    onClick = { actions.onUpdateProviderOption(id, OPTION_LOGIN_TYPE, LOGIN_WECHAT) },
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (loginType == LOGIN_WECHAT) "● 微信" else "微信") }
-            }
-            Button(
-                onClick = { actions.onWebLogin(id, "") },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (accounts.isEmpty()) "$label 登录" else "$label 重新登录（换号）")
-            }
-            if (accounts.isNotEmpty()) {
-                OutlinedButton(
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionCard {
+                SectionLabel("登录 Marvis 马维斯")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { actions.onUpdateProviderOption(id, OPTION_LOGIN_TYPE, LOGIN_QQ) },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (loginType == LOGIN_QQ) "● QQ" else "QQ") }
+                    OutlinedButton(
+                        onClick = { actions.onUpdateProviderOption(id, OPTION_LOGIN_TYPE, LOGIN_WECHAT) },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (loginType == LOGIN_WECHAT) "● 微信" else "微信") }
+                }
+                Text(
+                    text = "选 QQ 或微信后点下面的按钮，在弹出的页面里扫码/授权。登录完成后自动添加账号。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
                     onClick = { actions.onInAppLogin(id, "") },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("应用内登录（新开账号）")
+                    Text(if (accounts.isEmpty()) "$label 登录" else "$label 登录新账号")
                 }
+                OutlinedButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (expanded) "收起粘贴回调链接" else "粘贴回调链接导入")
+                }
+                if (expanded) {
+                    OutlinedTextField(
+                        value = raw,
+                        onValueChange = { raw = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        maxLines = 6,
+                        label = { Text("回调链接（含 code）") },
+                    )
+                    Button(
+                        onClick = {
+                            actions.onImport(id, raw.trim())
+                            raw = ""
+                        },
+                        enabled = raw.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("导入")
+                    }
+                }
+                Text(
+                    text = "日额度：每号每天 1000 万计费 token（缓存读取不计费）；单号并发上限 2~3。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Text(
-                text = "日额度：每号每天 1000 万计费 token（缓存读取不计费）；单号并发上限 2~3。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 
@@ -115,32 +143,6 @@ object MarvisUi : ProviderUi {
                     Text("刷新额度")
                 }
             }
-        }
-    }
-
-    @Composable
-    override fun SettingsSection(
-        settings: dev.aigw.core.gateway.ProviderSettings,
-        onUpdate: (dev.aigw.core.gateway.ProviderSettings) -> Unit,
-    ) {
-        val loginType = settings.options[OPTION_LOGIN_TYPE]?.ifEmpty { LOGIN_QQ } ?: LOGIN_QQ
-        SectionCard {
-            SectionLabel("Marvis 登录方式")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { onUpdate(settings.copy(options = settings.options + (OPTION_LOGIN_TYPE to LOGIN_QQ))) },
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (loginType == LOGIN_QQ) "● QQ" else "QQ") }
-                OutlinedButton(
-                    onClick = { onUpdate(settings.copy(options = settings.options + (OPTION_LOGIN_TYPE to LOGIN_WECHAT))) },
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (loginType == LOGIN_WECHAT) "● 微信" else "微信") }
-            }
-            Text(
-                text = "QQ 与微信登录是同一腾讯账号体系的两种入口，额度通用；换登录方式后需要重新登录。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
