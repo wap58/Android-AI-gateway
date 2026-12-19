@@ -115,43 +115,39 @@ class LingxiToolBridgeTest {
     }
 
     @Test
-    fun `图片请求被拒绝（结构化 image_url）`() {
-        val body = """{"model":"lingxi/deepseek-v4.1-flash-1214","messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
-        val reason = LingxiPrompt.imageRejectReason(body)
-        assertTrue(reason != null && reason.contains("不支持图像"), "应拒绝：$reason")
+    fun `图片请求不再直接 400，而是把图片降级成文字说明`() {
+        // 2026-12-19 用户实测：灵犀 DeepSeek V4.1 Flash 带图 → HTTP 400。
+        // 现在不再在入口拒绝，桌面端 normalizeMessages 把图片 part 换成文字说明继续对话。
+        val msgs = com.google.gson.JsonParser.parseString("""[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]""").asJsonArray
+        val normalized = LingxiToolBridge.normalizeMessages(msgs)
+        val content = normalized[0].asJsonObject.get("content").asString
+        assertTrue(content.contains("看图"), "正文保留：$content")
+        assertTrue(content.contains("图片"), "图片被换成文字说明：$content")
     }
 
     @Test
-    fun `图片请求被拒绝（Minis 的图片占位文本）`() {
-        val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"text","text":"[Image attached at /var/minis/attachments/uploads/x.webp. This model cannot view images directly"}]}]}"""
-        val reason = LingxiPrompt.imageRejectReason(body)
-        assertTrue(reason != null, "图片占位文本也要拒绝")
+    fun `网页版拼 prompt 时图片 part 也变成文字说明（不再被静默丢弃）`() {
+        val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":[{"type":"text","text":"这图里是什么"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
+        val prompt = LingxiPrompt.build(com.google.gson.JsonParser.parseString(body).asJsonObject.getAsJsonArray("messages"))
+        assertTrue(prompt.contains("这图里是什么"), "正文保留：$prompt")
+        assertTrue(prompt.contains("图片"), "图片要有占位说明：$prompt")
     }
 
     @Test
-    fun `纯文字请求不被拒绝`() {
+    fun `纯文字拼 prompt 正常`() {
         val body = """{"model":"lingxi-web/free","messages":[{"role":"user","content":"你好"}]}"""
-        assertEquals(null, LingxiPrompt.imageRejectReason(body))
+        val prompt = LingxiPrompt.build(com.google.gson.JsonParser.parseString(body).asJsonObject.getAsJsonArray("messages"))
+        assertTrue(prompt.contains("你好"), "纯文字照常：$prompt")
     }
 
     @Test
-    fun `历史消息里有图片占位时，后续纯文字轮不再被拒`() {
-        // 2026-12-18 用户实测「给它说任何东西都是 400」的回归：
-        // 图片占位文本永久留在历史里，不能因为历史含图就拒掉之后的每一轮。
+    fun `历史消息里有图片占位时，后续纯文字轮照常`() {
         val body = """{"model":"lingxi-web/free","messages":[
             {"role":"user","content":[{"type":"text","text":"看图"},{"type":"text","text":"[attached image: /x.webp]"}]},
             {"role":"assistant","content":"看不到图"},
             {"role":"user","content":"那你再说句话"}]}"""
-        assertEquals(null, LingxiPrompt.imageRejectReason(body), "历史含图不影响本轮纯文字")
-    }
-
-    @Test
-    fun `本轮带图仍然拒绝（即使是结构化 image_url）`() {
-        val body = """{"model":"lingxi-web/free","messages":[
-            {"role":"user","content":"你好"},
-            {"role":"assistant","content":"你好"},
-            {"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}"""
-        assertTrue(LingxiPrompt.imageRejectReason(body) != null, "本轮带图必须拒")
+        val prompt = LingxiPrompt.build(com.google.gson.JsonParser.parseString(body).asJsonObject.getAsJsonArray("messages"))
+        assertTrue(prompt.contains("那你再说句话"), "末轮提问必须在：$prompt")
     }
 
     @Test

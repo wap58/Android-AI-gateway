@@ -201,7 +201,20 @@ internal object LingxiPrompt {
             val sb = StringBuilder()
             c.asJsonArray.forEach { part ->
                 val p = runCatching { part.asJsonObject }.getOrNull() ?: return@forEach
-                if (p.str("type") == "text") sb.append(p.str("text"))
+                val type = p.str("type").lowercase()
+                // ★ 2026-12-19：图片 part **不能直接丢**（旧实现只取 text → 模型完全不知道有图，
+                //   于是「你看不到图」；而把 image_url 原样发给上游会 400）。
+                //   改成一句占位说明（对照 magpie-wps-lingxi 的 dropImageParts）。
+                if (type in IMAGE_PART_TYPES) {
+                    if (sb.isNotEmpty()) sb.append('\n')
+                    sb.append("[用户附了一张图片；当前通道不支持图片输入，看不到图片内容]")
+                    return@forEach
+                }
+                if (type == "text" || type.isEmpty()) sb.append(p.str("text"))
+                else {
+                    val t = p.str("text")
+                    if (t.isNotEmpty()) sb.append(t)
+                }
             }
             return sb.toString()
         }

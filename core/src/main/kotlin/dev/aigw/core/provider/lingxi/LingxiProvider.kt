@@ -328,7 +328,9 @@ class LingxiProvider(
      */
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
-        LingxiPrompt.imageRejectReason(openAiBody)?.let { return FailedChatCall(400, it) }
+        // ★ 2026-12-19：不再对带图请求直接 400 拒绝。灵犀桌面端 agent-runtime 不吃内联
+        //   image_url（上游回 HTTP 400），但直接把整轮对话打成 400 体验更差。改为「把图片
+        //   部分换成一句文字说明」继续对话（对照 magpie-wps-lingxi 的 dropImageParts）。
         val streaming = LingxiPrompt.isStreaming(openAiBody)
         val model = LingxiPrompt.modelOf(openAiBody)
 
@@ -373,7 +375,6 @@ class LingxiProvider(
     /** 网页 aigc 平面（0 智点）的对话。 */
     private fun openChatWeb(account: ProviderAccount, openAiBody: String): ChatCall {
         val cred = credentialOf(account) ?: return FailedChatCall(401, "凭证无法解析")
-        LingxiPrompt.imageRejectReason(openAiBody)?.let { return FailedChatCall(400, it) }
         val streaming = LingxiPrompt.isStreaming(openAiBody)
         // ★ 网页版固定用默认模型：上游网页 aigc 平面不吃 model 参数（选谁都一样），
         //   对外只有 `lingxi-web/free` 一个模型名，这里不能把 "free" 发给上游。
