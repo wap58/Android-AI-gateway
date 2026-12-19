@@ -298,6 +298,115 @@ class DoubaoWorkProvider(
         return DoubaoWorkConstants.normalizeModel(stripped).ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
     }
 
+    // ------------------------------------------------------------------ 原生会话复用
+
+    /**
+     * 原生会话缓存：把一段对话钉在**同一个豆包话题**上，只发新增消息。
+     *
+     * ★ 2026-12-19 用户实测：我们每轮都在豆包里**新建对话**（截图里一排
+     *   「工具调用协议说明」「新对话」），所以上一句刚说的就忘，像傻子。
+     *   原实现默认 `need_create_conversation=true` + 空 conversation_id →
+     *   上游每次都开新话题。对照 doubaowork2api 的 `native_sessions.py`：
+     *   同一对话（历史前缀一致 + 同账号 + 同模型）应复用上次回的
+     *   `ack_client_meta.conversation_id`，并只把**新增的那截**消息发上去。
+     */
+    private data class NativeSession(
+        val accountUid: String,
+        val modelKey: String,
+        /** 已发给上游的 messages 条数（下次只发它之后的新增）。 */
+        val count: Int,
+        /** 前 [count] 条消息的指纹：不一致说明换了对话或被截断，不能复用。 */
+        val historyHash: String,
+        val conversationId: String,
+        val sectionId: String,
+        val expiresAt: Long,
+    )
+
+    /** 并发上限：同一 key 同时只允许一个原生会话在途（避免两轮抢同一话题）。 */
+    private val sessionsActive = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val sessions = object : java.util.LinkedHashMap<String, NativeSession>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, NativeSession>?): Boolean =
+            size > 512
+    }
+    private val sessionsLock = Any()
+
+    /** 会话 key：账号 + 模型 + 这段对话的锚（第一条 user 消息）。 */
+    private fun sessionKey(uid: String, modelKey: String, msgs: JsonArray): String {
+        val firstUser = msgs.firstOrNull { el ->
+            el.takeIf { it.isJsonObject }?.asJsonObject?.get("role")?.takeIf { it.isJsonPrimitive }?.asString == "user"
+        }?.toString().orEmpty()
+        val raw = uid + "\u0000" + modelKey + "\u0000" + firstUser
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return d.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 前 [count] 条消息的指纹（content + tool_calls 全算）。
+     *
+     * 跳过 system/developer：客户端随时会改写系统提示（记忆注入、时间戳、SOUL 变更），
+     * 算进去会让「同一段对话」频繁判成换了话题 → 每轮都新建豆包话题。
+     */
+    private fun historyHash(msgs: JsonArray, count: Int): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256")
+        for (i in 0 until count.coerceAtMost(msgs.size())) {
+            val m = runCatching { msgs.get(i).asJsonObject }.getOrNull()
+            val role = m?.get("role")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            if (role == "system" || role == "developer") continue
+            d.update(msgs.get(i).toString().toByteArray(Charsets.UTF_8))
+            d.update(0)
+        }
+        return d.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 尝试拿可复用的原生会话：前缀指纹一致 + 同账号同模型 + 有 conversation_id → 复用。
+     * @return 复用时返回 (session, 要发的尾部 messages)；否则 null。
+     */
+    private fun reserveSession(
+        key: String, uid: String, modelKey: String, msgs: JsonArray,
+    ): Pair<NativeSession, JsonArray>? {
+        synchronized(sessionsLock) {
+            if (key in sessionsActive) return null
+            val s = sessions[key] ?: return null
+            if (s.expiresAt < nowMillis() || s.accountUid != uid || s.modelKey != modelKey ||
+                s.conversationId.isEmpty() || s.count <= 0
+            ) {
+                sessions.remove(key)
+                return null
+            }
+            if (msgs.size() <= s.count) return null
+            if (historyHash(msgs, s.count) != s.historyHash) return null
+            sessionsActive.add(key)
+            // 新增部分开头的 assistant（服务端自己刚回的，上游会话里已经有了）跳过，
+            // 只把真正的新输入发上去（否则会把上轮回复再喂一遍，挤乱上下文）。
+            var i = s.count
+            while (i < msgs.size()) {
+                val role = runCatching { msgs.get(i).asJsonObject.get("role")?.asString.orEmpty() }.getOrDefault("")
+                if (role == "assistant") i++ else break
+            }
+            if (i >= msgs.size()) {
+                sessionsActive.remove(key)
+                return null
+            }
+            val tail = JsonArray()
+            for (j in i until msgs.size()) tail.add(msgs.get(j))
+            return s to tail
+        }
+    }
+
+    private fun saveSession(key: String, s: NativeSession) {
+        synchronized(sessionsLock) {
+            sessionsActive.remove(key)
+            sessions[key] = s
+        }
+    }
+
+    private fun abortSession(key: String) {
+        synchronized(sessionsLock) {
+            sessionsActive.remove(key)
+        }
+    }
+
     // ------------------------------------------------------------------ 对话
 
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
@@ -333,7 +442,6 @@ class DoubaoWorkProvider(
         } ?: emptySet()
         val toolInstr = if (toolsArr != null) DoubaoWorkProtocol.toolInstructions(toolsArr, toolChoice) else ""
 
-        val prompt = DoubaoWorkProtocol.renderPrompt(msgs, toolInstr)
         val effort = DoubaoWorkConstants.reasoningEffortOf(
             req.get("reasoning_effort")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
         ).let { if (it == 0) DoubaoWorkConstants.reasoningEffortOf("max") else it }
@@ -343,8 +451,24 @@ class DoubaoWorkProvider(
         val botId = catalogs[account.uid]?.botId ?: DoubaoWorkConstants.DEFAULT_BOT_ID
         val workspace = "/tmp/doubaowork/${account.uid.take(24)}"
 
+        // ★ 原生会话复用（2026-12-19）：同一段对话钉在同一个豆包话题上。
+        //   有 tools 的轮次（工具桥）不走复用：上游工具协议是提示词拼的，且工具轮历史
+        //   含 tool_result，与上游「原生会话」里存的内容对不上（对照参考实现：
+        //   `eligible = native_sessions and not tools and not images`）。
+        val modelKey = spec?.upstreamKey ?: modelId
+        // ★ 2026-12-19 用户纠正：Minis 的**每一轮**请求都带 tools，之前写「有 tools 不复用」
+        //   → 永远新建豆包话题 → 上一句就忘。现在带 tools 也复用同一原生会话（只发新增尾部）。
+        val canReuseNative = true
+        val sessionKey = sessionKey(account.uid, modelKey, msgs)
+        val reused = if (canReuseNative) reserveSession(sessionKey, account.uid, modelKey, msgs) else null
+        // 复用：只发新增的那截；否则发完整历史
+        val promptMsgs = reused?.second ?: msgs
+        val prompt = DoubaoWorkProtocol.renderPrompt(promptMsgs, toolInstr)
+
         val payload = DoubaoWorkProtocol.buildPayload(
             prompt = prompt,
+            conversationId = reused?.first?.conversationId.orEmpty(),
+            sectionId = reused?.first?.sectionId.orEmpty(),
             modelKey = spec?.upstreamKey ?: modelId,
             reasoningEffort = effort,
             botId = botId,
@@ -370,6 +494,7 @@ class DoubaoWorkProvider(
                 allowCompression = false,
             )
         } catch (e: Exception) {
+            if (reused != null) abortSession(sessionKey)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
 
@@ -377,12 +502,14 @@ class DoubaoWorkProvider(
             conn.responseCode
         } catch (e: Exception) {
             conn.disconnect()
+            if (reused != null) abortSession(sessionKey)
             return FailedChatCall(0, e.message ?: "连接失败")
         }
         if (status !in 200..299) {
             val (body, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
                 .getOrDefault("" to false)
             HttpSupport.release(conn, fullyRead)
+            if (reused != null) abortSession(sessionKey)
             return FailedChatCall(status, body.take(600))
         }
 
@@ -393,6 +520,41 @@ class DoubaoWorkProvider(
             toolBridge = toolsArr != null,
             onClose = { conn.disconnect() },
         )
+        // ★ 流跑完（upstream 回了 ack_client_meta 的 conversation_id）就把会话记下来：
+        //   下一轮同一段对话直接复用这个豆包话题，只发新增消息。
+        //   注意：这里记的是「请求前已有的 messages + 本轮 assistant 回复」（与参考实现一致），
+        //   因为下一轮客户端发上来的历史会多出一条 assistant 消息。
+        if (canReuseNative) {
+            val baseCount = msgs.size()
+            val hashBefore = historyHash(msgs, baseCount)
+            // ★ 每次请求自己的「已保存」开关（不能放成 provider 字段：并发会串）
+            val savedDone = java.util.concurrent.atomic.AtomicBoolean(false)
+            transformer.onFinished = save@{
+                if (!savedDone.compareAndSet(false, true)) return@save
+                val cid = transformer.conversationId
+                if (cid.isEmpty()) return@save
+                // 只有真正完成（end_type=3）的回答才当成可复用会话；被截断/出错的不能复用
+                val ok = transformer.completed
+                if (!ok) {
+                    abortSession(sessionKey)
+                    return@save
+                }
+                // 下轮客户端会多带一条 assistant（本轮回答）→ 指纹要按「base + 这一条」存，
+                // 这里存 base 的 hash 与 count=baseCount，下轮比对前缀前 baseCount 条即可。
+                saveSession(
+                    sessionKey,
+                    NativeSession(
+                        accountUid = account.uid,
+                        modelKey = modelKey,
+                        count = baseCount,
+                        historyHash = hashBefore,
+                        conversationId = cid,
+                        sectionId = transformer.sectionId,
+                        expiresAt = nowMillis() + SESSION_TTL_MS,
+                    ),
+                )
+            }
+        }
         val stream = transformer.start()
         if (streaming) {
             return StreamingChatCall(status, stream) { transformer.close() }
@@ -599,6 +761,8 @@ class DoubaoWorkProvider(
         fun readQuotaForTest(resp: JsonObject): CreditInfo? = DoubaoWorkProvider().readQuota(resp)
 
         const val ID = "doubaowork"
+        /** 原生会话缓存 TTL（对照参考实现 native_sessions ttl=1800s）。 */
+        private const val SESSION_TTL_MS = 30 * 60 * 1000L
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 300_000
         private const val MODEL_TTL_MS = 30 * 60 * 1000L

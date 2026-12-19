@@ -146,4 +146,17 @@ class DoubaoWorkProtocolTest {
         assertTrue(info.detail.contains("套餐 剩 7200/7200"), info.detail)
         assertTrue(info.detail.contains("赠送 剩 3227/7300"), info.detail)
     }
+    @Test
+    fun `payload 复用会话字段`() {
+        val p = DoubaoWorkProtocol.buildPayload(
+            prompt = "hi", modelKey = "person-x", reasoningEffort = 4, botId = "b1",
+            deviceId = "d1", deviceName = "DOUBAO-LINUX", appId = "a1", workspace = "/w",
+            conversationId = "conv-abc", sectionId = "sec-7",
+        )
+        val cm = p.getAsJsonObject("client_meta")
+        assertEquals("conv-abc", cm.get("conversation_id").asString)
+        assertEquals("sec-7", cm.get("last_section_id").asString)
+        assertEquals("", cm.get("local_conversation_id").asString)
+        assertEquals(false, p.getAsJsonObject("option").get("need_create_conversation").asBoolean)
+    }
 }

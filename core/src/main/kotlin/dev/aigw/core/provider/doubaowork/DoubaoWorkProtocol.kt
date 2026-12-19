@@ -327,7 +327,11 @@ internal object DoubaoWorkProtocol {
         workspace: String,
         memoryProfile: String = "",
         contextWindow: Long = 0L,
+        /** 复用已有原生会话：传上游上次回的 conversation_id / section_id，needCreate=false。 */
+        conversationId: String = "",
+        sectionId: String = "",
     ): JsonObject {
+        val needCreate = conversationId.isEmpty()
         val localMessageId = java.util.UUID.randomUUID().toString()
         val taskParam = JsonObject().apply {
             addProperty("runtime_type", 2)
@@ -412,7 +416,7 @@ internal object DoubaoWorkProtocol {
             addProperty("scene_type", 0)
             addProperty("unique_key", java.util.UUID.randomUUID().toString())
             addProperty("start_seq", 0)
-            addProperty("need_create_conversation", true)
+            addProperty("need_create_conversation", needCreate)
             add("conversation_init_option", JsonObject().apply {
                 addProperty("project_id", "")
                 addProperty("need_ack_conversation", true)
@@ -459,10 +463,16 @@ internal object DoubaoWorkProtocol {
 
         return JsonObject().apply {
             add("client_meta", JsonObject().apply {
-                addProperty("local_conversation_id", "local_" + java.util.UUID.randomUUID().toString().replace("-", "").take(16))
-                addProperty("conversation_id", "")
+                // ★ 2026-12-19 原生会话复用（对照 doubaowork2api native_sessions）：
+                //   复用时不带 local_conversation_id，带上次的 conversation_id / last_section_id，
+                //   否则上游每轮都新建一个话题 → 问一句忘一句（用户实测截图里一堆「工具调用协议说明」新对话）。
+                addProperty(
+                    "local_conversation_id",
+                    if (needCreate) "local_" + java.util.UUID.randomUUID().toString().replace("-", "").take(16) else "",
+                )
+                addProperty("conversation_id", if (needCreate) "" else conversationId)
                 addProperty("bot_id", botId)
-                addProperty("last_section_id", "")
+                addProperty("last_section_id", if (needCreate) "" else sectionId)
                 add("last_message_index", com.google.gson.JsonNull.INSTANCE)
             })
             add("messages", messages)
@@ -473,7 +483,7 @@ internal object DoubaoWorkProtocol {
                 addProperty("use_deep_think", "10001")
                 addProperty("agent_mode", "1")
                 addProperty("conversation_init_option", "{\"project_id\":\"\",\"need_ack_conversation\":true}")
-                addProperty("sub_conv_firstmet_type", "1")
+                addProperty("sub_conv_firstmet_type", if (needCreate) "1" else "0")
                 addProperty("collection_id", "")
                 addProperty("is_finish", "1")
                 addProperty("commerce_credit_config_enable", "0")

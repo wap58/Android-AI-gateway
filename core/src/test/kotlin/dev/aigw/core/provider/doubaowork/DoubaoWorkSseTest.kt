@@ -47,4 +47,22 @@ class DoubaoWorkSseTest {
         val out = t.start().bufferedReader().readText()
         assertTrue(out.contains("结束"), out)
     }
+
+
+    @Test
+    fun `aack_client_meta 的 conversation_id 与 section_id 被采集`() {
+        val body = buildString {
+            append(sse("STREAM_MSG_NOTIFY", """{"ack_client_meta":{"conversation_id":"conv-123","section_id":"sec-9"}}"""))
+            append(sse("CHUNK_DELTA", """{"text":"好","block_id":"b1"}"""))
+            append(sse("SSE_REPLY_END", """{"end_type":3}"""))
+        }
+        val t = DoubaoWorkSseTransformer(
+            source = ByteArrayInputStream(body.toByteArray()),
+            model = "test",
+        )
+        t.start().readBytes()
+        kotlin.test.assertEquals("conv-123", t.conversationId, "要采集 conversation_id（会话复用钥匙）")
+        kotlin.test.assertEquals("sec-9", t.sectionId)
+        kotlin.test.assertTrue(t.completed, "end_type=3 应标 completed")
+    }
 }

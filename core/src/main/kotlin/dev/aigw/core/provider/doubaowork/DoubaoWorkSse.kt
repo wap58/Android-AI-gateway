@@ -95,6 +95,33 @@ internal class DoubaoWorkSseTransformer(
     /** 上游已回复完结（`SSE_REPLY_END` + `end_type=3`）：不再读后续字节。 */
     private var replyDone = false
 
+    /**
+     * 上游回的会话标识（`ack_client_meta`）：复用同一个原生会话要用。
+     * 对照 doubaowork2api：`ack.conversation_id` / `ack.section_id`。
+     */
+    @Volatile
+    var conversationId: String = ""
+        private set
+    @Volatile
+    var sectionId: String = ""
+        private set
+
+    /** 本次回答是否真正完成了（`SSE_REPLY_END` end_type=3）；未完成则不能把它记成可复用会话。 */
+    @Volatile
+    var completed: Boolean = false
+        private set
+
+    /** 本次可见正文（不含推理）——会话复用要塞回下轮 history 的 assistant 内容。 */
+    @Volatile
+    var collectedContent: String = ""
+        private set
+    @Volatile
+    var collectedReasoningText: String = ""
+        private set
+
+    /** 结束时的回调（pump 收尾后调用）：供 provider 把 conversation_id 存进会话缓存。 */
+    var onFinished: (() -> Unit)? = null
+
     private fun pump() {
         val parser = DoubaoWorkProtocol.TextParser()
         try {
@@ -123,9 +150,12 @@ internal class DoubaoWorkSseTransformer(
             // 中途断开：保留已收内容
         } finally {
             finishTurn()
+            collectedContent = collected.toString()
+            collectedReasoningText = collectedReasoning.toString()
             runCatching { pipeOut.close() }
             runCatching { source.close() }
             onClose()
+            runCatching { onFinished?.invoke() }
         }
     }
 
@@ -135,6 +165,14 @@ internal class DoubaoWorkSseTransformer(
         if (trimmed.isEmpty() || trimmed == "{}" || trimmed == "[DONE]") return
         val o = runCatching { JsonParser.parseString(trimmed).asJsonObject }.getOrNull() ?: return
         if (eventName.isNotEmpty()) o.addProperty("_event", eventName)
+        // ★ 2026-12-19：上游在事件里带 `ack_client_meta.{conversation_id,section_id}`，
+        //   这是「原生会话复用」的钥匙（不记下来每轮都会新建话题 → 上一句就忘）。
+        o.get("ack_client_meta")?.takeIf { it.isJsonObject }?.asJsonObject?.let { ack ->
+            ack.get("conversation_id")?.takeIf { it.isJsonPrimitive }?.asString
+                ?.takeIf { it.isNotEmpty() }?.let { conversationId = it }
+            ack.get("section_id")?.takeIf { it.isJsonPrimitive }?.asString
+                ?.takeIf { it.isNotEmpty() }?.let { sectionId = it }
+        }
         // 错误码
         DoubaoWorkProtocol.classifyBodyError(o)?.let { err ->
             emitError(err.kind, err.message, err.code)
@@ -150,13 +188,14 @@ internal class DoubaoWorkSseTransformer(
             val endType = o.get("end_type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
             if (endType == "3" || endType.isEmpty()) {
                 replyDone = true
+                completed = true
                 // 仍要把这一帧里可能的文本块吃掉（end_type=3 一般不带内容，稳妥起见）
                 val frags = parser.feed(o)
                 for ((kind, text) in frags) {
                     if (text.isEmpty()) continue
                     if (kind == "reasoning") {
                         collectedReasoning.append(text)
-                        if (!toolBridge) emitDelta("reasoning_content", text, null)
+                        emitDelta("reasoning_content", text, null)
                     } else if (toolBridge) buffered.append(text) else {
                         collected.append(text)
                         emitDelta("content", text, null)
@@ -170,12 +209,14 @@ internal class DoubaoWorkSseTransformer(
             if (text.isEmpty()) continue
             if (kind == "reasoning") {
                 collectedReasoning.append(text)
-                if (!toolBridge) emitDelta("reasoning_content", text, null)
+                // ★ 2026-12-19：工具桥模式以前把推理全吞了；模型只回 thinking、没正文时
+                //   网关看到「有 data 无 payload」→ 报「流式响应零内容」（用户改一句就报错）。
+                emitDelta("reasoning_content", text, null)
             } else {
                 if (toolBridge) buffered.append(text)
                 else {
                     collected.append(text)
-                    emitDelta("content", text, null)
+                    if (text.isNotEmpty()) emitDelta("content", text, null)
                 }
             }
         }
