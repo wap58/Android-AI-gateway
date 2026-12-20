@@ -133,7 +133,9 @@ class GatewayHttpServer(
 
     /** 聚合额度与配额查询端点：包含各供应商剩余额度及 Antigravity 的四个进度条指标。 */
     private fun dbgLogs(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        if (!isLocalhost(session)) return json(403, "{}")
+        // 本机判定不能只看 remoteIp：内网穿透把公网请求经 127.0.0.1 转进来，
+        // 暴露出去时一律不认「本机免 Key/免鉴权」。
+        if (!isTrustedLoopback(session)) return json(403, "{}")
         val filter = session.parms["grep"].orEmpty()
         val lines = engine.requestLog.lines()
             .asReversed()
@@ -270,7 +272,7 @@ class GatewayHttpServer(
      * 只返回摘要（cookie 不落地、不打印）。
      */
     private fun dbgDoubao(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        if (!isLocalhost(session)) return json(403, "{}")
+        if (!isTrustedLoopback(session)) return json(403, "{}")
         // /v1/dbg/doubao?chat=1|0 → 切「对话反代」开关（等同详情页那个 switch）
         session.parms["chat"]?.let { v ->
             val cur = engine.providerSettings(dev.aigw.core.provider.doubaowork.DoubaoWorkProvider.ID)
@@ -1236,6 +1238,8 @@ class GatewayHttpServer(
     }
 
     private fun authorize(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        // 登录回调会写入账号池（带外部给的 token/凭证），公网暴露时不能免鉴权接住
+        if (!isTrustedLoopback(session)) return json(403, "{\"error\":\"forbidden\"}")
         val query = session.queryParameterString.orEmpty()
         val callbackUrl = "http://127.0.0.1:${engine.settings().port}/authorize" +
             if (query.isEmpty()) "" else "?$query"
@@ -1255,10 +1259,26 @@ class GatewayHttpServer(
         return remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "localhost"
     }
 
+    /**
+     * 「本机」且当前没有对外暴露（未监听局域网、未开内网穿透）。
+     *
+     * ★ 为什么不能只用 [isLocalhost]：内网穿透（SSH -R / i996）把公网请求从同一台的
+     * 127.0.0.1 转发进来，remoteIp 就是 127.0.0.1 —— 只看 IP 会把公网来客当本机，
+     * 调试端点（/v1/dbg 系列）、本机免 Key 的 /v1/credits 与 /authorize 全都裸奔。
+     */
+    private fun isTrustedLoopback(session: NanoHTTPD.IHTTPSession): Boolean =
+        isLocalhost(session) && !engine.settings().exposeLan && !engine.i996Status().active
+
     private fun authorized(session: NanoHTTPD.IHTTPSession): Boolean {
         // 本地回环地址发起额度/探活查询免 Key，方便本地 Dashboard 面板脚本在非对话时也能常驻刷新
         val uri = session.uri.trimEnd('/').ifEmpty { "/" }
-        if (isLocalhost(session) && (uri == "/v1/credits" || uri == "/credits" || uri == "/v1/v1/credits" || uri == "/healthz")) {
+        // /healthz 只回 "ok"，没有任何数据；Root 守护脚本每 20 秒用 127.0.0.1 探它，
+        // 暴露期间也必须免 Key（否则守护误判网关挂了、反复拉起进程）。
+        if (isLocalhost(session) && uri == "/healthz") return true
+        // 额度查询仍只给「未对外暴露」的本机（公网穿透进来也是 127.0.0.1，不能算本机）
+        if (isTrustedLoopback(session) &&
+            (uri == "/v1/credits" || uri == "/credits" || uri == "/v1/v1/credits")
+        ) {
             return true
         }
         val settings = engine.settings()

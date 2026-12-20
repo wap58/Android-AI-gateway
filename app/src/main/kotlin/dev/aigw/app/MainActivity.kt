@@ -73,6 +73,7 @@ import dev.aigw.app.ui.ProviderListScreen
 import dev.aigw.app.ui.RequestRewriteScreen
 import dev.aigw.app.ui.ProviderCreditsScreen
 import dev.aigw.app.ui.ProxyScreen
+import dev.aigw.app.ui.TunnelScreen
 import dev.aigw.app.ui.ResilienceScreen
 import dev.aigw.app.ui.SecurityProtectionScreen
 import dev.aigw.app.ui.SubPage
@@ -321,6 +322,7 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
                 )
                 SubPage.KeepAlive -> KeepAliveScreen(state, viewModel) { subPage = null }
                 SubPage.Proxy -> ProxyScreen(state, viewModel) { subPage = null }
+                SubPage.Tunnel -> TunnelScreen(state, viewModel) { subPage = null }
                 SubPage.ApiSettings -> ApiSettingsScreen(state, viewModel) { subPage = null }
                 SubPage.SecurityProtection -> SecurityProtectionScreen(state, viewModel) { subPage = null }
                 SubPage.Resilience -> ResilienceScreen(state, viewModel) { subPage = null }
@@ -425,6 +427,7 @@ private fun MainTabs(
                 openLogs = { onTab(Tab.Logs) },
                 openTaskCenter = { onSubPage(SubPage.TaskCenter) },
                 openFreeModels = { onSubPage(SubPage.FreeModels) },
+                openTunnel = { onSubPage(SubPage.Tunnel) },
             )
             Tab.Providers -> ProviderListScreen(
                 state = state,

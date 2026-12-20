@@ -123,6 +123,57 @@ class CodeBuddyProvider(
         // 工具名被改写过时，响应里的调用名要还原（空表 = 直接透传）
         val restoreNames = request.toolNameRestore
 
+        // 先拿当前凭证发一次；401/403 时用 refreshToken 强刷一次再重试（原实现 401 直接
+        // 变 SESSION_DEAD → 账号被硬禁用，刷新 404 的 bug 期间用户就只看到「登录失效」）。
+        val first = sendChatOnce(credential, prepared, streaming, model, restoreNames)
+        val retryable = first is FailedChatCall && (first.status == 401 || first.status == 403)
+        if (!retryable) return first
+        val refreshed = forceRefreshNow(account, credential)
+        if (refreshed == null) return first
+        return sendChatOnce(refreshed, prepared, streaming, model, restoreNames)
+    }
+
+    /** 强刷一次（不走冷却、不看 expiresAt）；供 401/403 重试用，不直接改调用方 token。 */
+    private fun forceRefreshNow(account: ProviderAccount, credential: Credential): Credential? {
+        if (credential.refreshToken.isEmpty()) return null
+        val nowSeconds = nowMillis() / 1000
+        val uid = account.uid
+        synchronized(refreshLock) {
+            return try {
+                val (status, text) = postJson(
+                    "${chatBase(credential)}$PATH_TOKEN_REFRESH",
+                    credential,
+                    "{}",
+                    refreshHeaders(credential),
+                )
+                if (status !in 200..299) return null
+                val data = refreshEnvelopeData(text) ?: return null
+                val parsed = credentialOf(data)
+                if (parsed.accessToken.isEmpty()) return null
+                val newCred = credential.copy(
+                    accessToken = parsed.accessToken,
+                    refreshToken = parsed.refreshToken.ifEmpty { credential.refreshToken },
+                    domain = parsed.domain.ifEmpty { credential.domain },
+                    expiresAt = resolveRefreshedExpiry(parsed.expiresAt, parsed.accessToken, nowSeconds),
+                )
+                lastRefreshed = lastRefreshed + (uid to newCred)
+                if (lastRefreshFailedAt.containsKey(uid)) lastRefreshFailedAt = lastRefreshFailedAt - uid
+                if (refreshFailureStreak.containsKey(uid)) refreshFailureStreak = refreshFailureStreak - uid
+                hooks.onAccountUpdated(toProviderAccount(newCred))
+                newCred
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    private fun sendChatOnce(
+        credential: Credential,
+        prepared: String,
+        streaming: Boolean,
+        model: String,
+        restoreNames: Map<String, String>,
+    ): ChatCall {
         val conn = try {
             open("${chatBase(credential)}$PATH_CHAT", credential, prepared, chatHeaders(credential, prepared))
         } catch (e: Exception) {
@@ -219,6 +270,11 @@ class CodeBuddyProvider(
                 billingHeaders(credential),
             )
             if (status !in 200..299) {
+                // 401/403 是登录态掉了（上游返回 openresty 的 HTML 401 页）：
+                // 直接给用户一句「掉线了，请重新登录」，不要甩一整页 HTML 报错。
+                if (status == 401 || status == 403) {
+                    return CreditInfo(0, known = false, detail = "登录已掉线，请重新登录授权")
+                }
                 return CreditInfo(
                     0,
                     known = false,
@@ -1285,6 +1341,68 @@ class CodeBuddyProvider(
     @Volatile
     private var lastRefreshFailedAt: Map<String, Long> = emptyMap()
 
+    /**
+     * 定期无条件刷新（保鲜任务专用，与 buddy2api 的 KeepaliveAll 同思路）：
+     * 上游会滚动轮换 refresh_token，长期不用的那份会被判失效 → 只能重登。
+     * 每天把每个账号强刷一次，让 refresh_token「温着」。
+     *
+     * 不看 expiresAt（即使 access token 还很新也刷）；与 refreshAccount 共用同一把锁，
+     * 不碰失败冷却（刻意：日常刷新失败照样要对复检者如实失败，不是静默返回 null 躲开）。
+     */
+    /** 各账号上次保活刷新成功的秒级时间（按账号 + 区域）：每天刷一次即可。 */
+    @Volatile
+    private var lastKeepAliveAt: Map<String, Long> = emptyMap()
+
+    override fun keepAliveCredential(account: ProviderAccount): ProviderAccount? {
+        val credential = parse(account) ?: return null
+        if (credential.refreshToken.isEmpty()) return null
+        val nowSeconds = nowMillis() / 1000
+        val uid = account.uid
+        // 一天一次就够（不跟随引擎每小时的节奏）：flush 太勤反而像异常客户端
+        val lastAt = lastKeepAliveAt[uid]
+        if (lastAt != null && nowSeconds - lastAt < KEEPALIVE_INTERVAL_SECONDS) return null
+        synchronized(refreshLock) {
+            val again = lastKeepAliveAt[uid]
+            if (again != null && nowSeconds - again < KEEPALIVE_INTERVAL_SECONDS) return null
+            return try {
+                val (status, text) = postJson(
+                    "${chatBase(credential)}$PATH_TOKEN_REFRESH",
+                    credential,
+                    "{}",
+                    refreshHeaders(credential),
+                )
+                if (status !in 200..299) {
+                    refreshFailed(uid, nowSeconds, "保活 HTTP $status" + describeBody(text))
+                    null
+                } else {
+                    val data = refreshEnvelopeData(text)
+                    val parsed = data?.let { credentialOf(it) }
+                    if (parsed == null || parsed.accessToken.isEmpty()) {
+                        refreshFailed(uid, nowSeconds, "保活：响应里没有 accessToken" + describeBody(text))
+                        null
+                    } else {
+                        val refreshed = credential.copy(
+                            accessToken = parsed.accessToken,
+                            refreshToken = parsed.refreshToken.ifEmpty { credential.refreshToken },
+                            domain = parsed.domain.ifEmpty { credential.domain },
+                            expiresAt = resolveRefreshedExpiry(parsed.expiresAt, parsed.accessToken, nowSeconds),
+                        )
+                        lastKeepAliveAt = lastKeepAliveAt + (uid to nowSeconds)
+                        lastRefreshed = lastRefreshed + (uid to refreshed)
+                        if (lastRefreshFailedAt.containsKey(uid)) lastRefreshFailedAt = lastRefreshFailedAt - uid
+                        if (refreshFailureStreak.containsKey(uid)) refreshFailureStreak = refreshFailureStreak - uid
+                        val saved = toProviderAccount(refreshed)
+                        hooks.onAccountUpdated(saved)
+                        saved
+                    }
+                }
+            } catch (e: Exception) {
+                refreshFailed(uid, nowSeconds, "保活异常：${e.message}")
+                null
+            }
+        }
+    }
+
     override fun refreshAccount(account: ProviderAccount, skewSeconds: Long): ProviderAccount? {
         val credential = parse(account) ?: return null
         val nowSeconds = nowMillis() / 1000
@@ -1302,10 +1420,13 @@ class CodeBuddyProvider(
             val failedAt = lastRefreshFailedAt[uid]
             if (failedAt != null && nowSeconds - failedAt < REFRESH_COOLDOWN_SECONDS) return null
             return try {
+                // ★ body 必须非 null：postJson 的 method 是「body==null 则 GET」
+                //   （见 open() 默认值），传 null 会变成 GET /v2/plugin/auth/token/refresh →
+                //   上游回「404 page not found」（Go 风格），刷新永远失败、账号只能重登。
                 val (status, text) = postJson(
                     "${chatBase(credential)}$PATH_TOKEN_REFRESH",
                     credential,
-                    null,
+                    "{}",
                     refreshHeaders(credential),
                 )
                 if (status !in 200..299) {
@@ -1331,6 +1452,10 @@ class CodeBuddyProvider(
                 hooks.onVerbose("刷新凭证", "len=${text.length}")
                 lastRefreshed = lastRefreshed + (uid to refreshed)
                 if (lastRefreshFailedAt.containsKey(uid)) lastRefreshFailedAt = lastRefreshFailedAt - uid
+                // 成功一次就把连续失败计数清零：否则「过期盾」在 streak=1..2 时会一直拦请求
+                if (refreshFailureStreak.containsKey(uid)) refreshFailureStreak = refreshFailureStreak - uid
+                // 通知宿主落盘（否则刷新出的新 token 只在内存，重启后回到旧 refresh_token）
+                hooks.onAccountUpdated(toProviderAccount(refreshed))
                 toProviderAccount(refreshed)
             } catch (_: Exception) {
                 refreshFailed(uid, nowSeconds)
@@ -1488,6 +1613,10 @@ class CodeBuddyProvider(
             throw IllegalStateException("模型接口请求失败（${ep.label} $host$path）：${e.message}", e)
         }
         if (status !in 200..299) {
+            // 401/403 是登录态掉了：给用户一句可执行的提醒，不要把上游错误页/长串原文甩出来
+            if (status == 401 || status == 403) {
+                throw IllegalStateException("登录已掉线，请重新登录授权")
+            }
             throw IllegalStateException(failure("模型接口", ep, "$host$path", status, text))
         }
         val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
@@ -1972,6 +2101,9 @@ class CodeBuddyProvider(
         internal const val REFRESH_FALLBACK_TTL_SECONDS = 1800L
 
         const val REFRESH_COOLDOWN_SECONDS = 60L
+
+        /** WorkBuddy 每日保活刷新的最小间隔（20 小时，留余量不影响 Android 调度抖动）。 */
+        internal const val KEEPALIVE_INTERVAL_SECONDS = 20L * 3600L
 
         /**
          * 一个区域对应的出站端点。

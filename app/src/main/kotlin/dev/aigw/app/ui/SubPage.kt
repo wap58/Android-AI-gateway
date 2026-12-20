@@ -38,6 +38,9 @@ sealed interface SubPage {
     /** 代理设置：按供应商管理是否走代理。 */
     data object Proxy : SubPage
 
+    /** 内网穿透：i996.me 反向隧道。 */
+    data object Tunnel : SubPage
+
     /** 接入设置：端口与 API Key。 */
     data object ApiSettings : SubPage
 

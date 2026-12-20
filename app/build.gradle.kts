@@ -58,8 +58,8 @@ android {
         // 1.1.6：豆包并入每日自动签到（含「今天签完了吗」的判定）
         // 1.2.0：小浣熊验证码稳定性（保留设备 Cookie + 三轮点击重试）；
         //        小浣熊移动端首登 3000；Qoder 免费版标为不适用
-        versionCode = 290
-        versionName = "1.2.5"
+        versionCode = 297
+        versionName = "1.2.6"
 
         // ★ 构建通道标记（2026-12-18 用户要求）：不改版本号命名规则，
         //   由构建方注入一个资源字符串，App 自己读它来显示「CI 测试版 / 正式版」。
@@ -130,6 +130,12 @@ android {
             "META-INF/DEPENDENCIES",
             "META-INF/LICENSE*",
             "META-INF/NOTICE*",
+            // JSch（mwiede 0.2.21）是多版本 jar，META-INF/versions/N/OSGI-INF/MANIFEST.MF
+            // 与主 manifest 重名，不排除会报 mergeReleaseJavaResource 冲突
+            "META-INF/versions/*/OSGI-INF/MANIFEST.MF",
+            "META-INF/versions/*/module-info.class",
+            "META-INF/versions/*/com/jcraft/**",
+            "META-INF/OSGI-INF/MANIFEST.MF",
         )
     }
 }

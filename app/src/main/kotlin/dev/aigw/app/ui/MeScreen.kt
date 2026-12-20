@@ -150,6 +150,16 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
             ) { open(SubPage.Proxy) }
             EditorialRow(
                 "",
+                "内网穿透",
+                "i996.me 反向隧道，远程访问网关",
+                when {
+                    state.i996Status.connected -> "已连接"
+                    state.i996Status.active -> "连接中"
+                    else -> "未启用"
+                },
+            ) { open(SubPage.Tunnel) }
+            EditorialRow(
+                "",
                 "保活与权限",
                 "通知、电池优化与后台限制",
                 if (state.keepAlive?.allGood == true) "就绪" else "待配置",

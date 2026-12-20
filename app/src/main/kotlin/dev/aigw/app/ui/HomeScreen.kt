@@ -78,6 +78,7 @@ fun HomeScreen(
     openLogs: () -> Unit,
     openTaskCenter: () -> Unit,
     openFreeModels: () -> Unit,
+    openTunnel: () -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -116,6 +117,7 @@ fun HomeScreen(
             onStart = { startWithNotificationPermission() },
             onStop = { viewModel.stopGateway() },
             onRefreshCredits = { viewModel.refreshAllCredits() },
+            onOpenTunnel = openTunnel,
             onCopy = { text, message ->
                 clipboard.setText(AnnotatedString(text))
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -246,6 +248,7 @@ private fun ConsoleCard(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRefreshCredits: () -> Unit,
+    onOpenTunnel: () -> Unit,
     onCopy: (String, String) -> Unit,
 ) {
     val gold = LocalAppColors.current.goldStart
@@ -301,15 +304,23 @@ private fun ConsoleCard(
 
         val localUrl = state.localUrl.ifEmpty { "http://127.0.0.1:${state.port}/v1" }
         AddressRow("本机", localUrl) { onCopy(localUrl, "已复制本机地址") }
-        AddressRow(
-            label = "局域网",
-            value = lanUrl ?: "未连接 Wi-Fi（局域网不可用）",
-            onCopy = lanUrl?.let { url -> { onCopy(url, "已复制局域网地址") } },
-        )
+        // 只有开启「同时监听局域网」时才显示局域网地址（关闭时网关只绑 127.0.0.1，局域网根本连不上）
+        if (state.settings.exposeLan) {
+            AddressRow(
+                label = "局域网",
+                value = lanUrl ?: "未连接 Wi-Fi（局域网不可用）",
+                onCopy = lanUrl?.let { url -> { onCopy(url, "已复制局域网地址") } },
+            )
+        }
+        // 内网穿透已连接时才显示公网地址（格式与上面两条一致）
+        val tunnelUrl = state.i996Status.publicUrl
+        if (state.i996Status.connected && tunnelUrl.isNotEmpty()) {
+            AddressRow("公网", tunnelUrl) { onCopy(tunnelUrl, "已复制公网地址") }
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -322,14 +333,15 @@ private fun ConsoleCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Box(Modifier.size(6.dp).clip(CircleShape).background(gold))
                     Text(
-                        text = if (state.running) "停止网关服务" else "启动网关服务",
+                        text = if (state.running) "停止服务" else "启动服务",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.surface,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
                     )
                 }
             }
@@ -344,11 +356,38 @@ private fun ConsoleCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    "刷新全部额度",
+                    "刷新额度",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
                 )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(MaterialTheme.shapes.medium)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.onSurface, MaterialTheme.shapes.medium)
+                    .clickable(onClick = onOpenTunnel)
+                    .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (state.i996Status.connected) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(MaterialTheme.colorScheme.tertiary))
+                    }
+                    Text(
+                        "内网穿透",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

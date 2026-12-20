@@ -20,6 +20,8 @@ dependencies {
     // 在本机 JVM 直接跑测试/联调，也能原样打进 Android 应用。
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    // i996 内网穿透：SSH -R（用户名=token，none 认证，服务端分配端口）
+    implementation("com.github.mwiede:jsch:0.2.21")
     testImplementation(kotlin("test"))
 }
 

@@ -39,6 +39,8 @@ import dev.aigw.core.gateway.ProviderInfo
 import dev.aigw.core.gateway.ProviderModelsChunk
 import dev.aigw.core.gateway.ProviderSettings
 import dev.aigw.core.gateway.ProxySettings
+import dev.aigw.core.tunnel.I996Settings
+import dev.aigw.core.tunnel.I996Tunnel
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.pool.PoolSummary
 import dev.aigw.core.provider.ACTION_CHECKIN
@@ -339,6 +341,9 @@ data class AppUiState(
     val settings: GatewaySettings = GatewaySettings(),
     /** 代理设置。 */
     val proxy: ProxySettings = ProxySettings(),
+    /** 内网穿透设置与当前连接状态。 */
+    val i996: I996Settings = I996Settings(),
+    val i996Status: I996Tunnel.Status = I996Tunnel.Status(),
     val dynamicColor: Boolean = false,
     /** 悬浮底栏：导航栏浮在内容上的液态玻璃胶囊。 */
     val floatingNavBar: Boolean = true,
@@ -415,6 +420,8 @@ private class Snapshot(
     val logs: List<LogLine>,
     val settings: GatewaySettings,
     val proxy: ProxySettings,
+    val i996: I996Settings,
+    val i996Status: I996Tunnel.Status,
     val keepAlive: KeepAliveStatus,
     val security: dev.aigw.core.security.SecuritySettings,
     val evidences: List<dev.aigw.core.security.OutboundEvidence>,
@@ -539,6 +546,13 @@ class AppViewModel(
             kotlinx.coroutines.delay(1_500)
             ensureModelsLoaded()
         }
+        // 内网穿透状态变化（后台线程）→ 直接写 state（StateFlow 线程安全）
+        engine.setI996StatusListener { st ->
+            val cur = _state.value
+            if (cur.i996Status != st) {
+                _state.value = cur.copy(i996Status = st)
+            }
+        }
         refresh()
         // 自动检查更新：默认开启，每天最多一次，失败静默
         maybeAutoCheckUpdate()
@@ -550,6 +564,7 @@ class AppViewModel(
     override fun onCleared() {
         engine.onAccountsChanged = null
         engine.setStartupDataReadyListener(null)
+        engine.setI996StatusListener(null)
     }
 
     // ------------------------------------------------------------------ 读取
@@ -574,6 +589,8 @@ class AppViewModel(
                     logs = engine.requestLog.lines(),
                     settings = engine.settings(),
                     proxy = engine.proxySettings(),
+                    i996 = engine.i996Settings(),
+                    i996Status = engine.i996Status(),
                     keepAlive = KeepAlive.status(app),
                     security = engine.securitySettings(),
                     evidences = engine.sanitizer.evidenceList(),
@@ -612,6 +629,8 @@ class AppViewModel(
                 logs = snapshot.logs,
                 settings = snapshot.settings,
                 proxy = snapshot.proxy,
+                i996 = snapshot.i996,
+                i996Status = snapshot.i996Status,
                 keepAlive = snapshot.keepAlive,
                 security = snapshot.security,
                 evidences = snapshot.evidences,
@@ -918,20 +937,34 @@ class AppViewModel(
      * 所以这里检测到这两项变化且网关正在运行时，自动重启一次。
      */
     fun updateSettings(updated: GatewaySettings) {
+        // 安全要求（2026-12-20）：API Key 必填；留空保存时自动随机生成（tyd- 前缀 32 位）
+        val autoKey = updated.apiKey.isBlank()
+        val fixed = if (autoKey) updated.copy(apiKey = dev.aigw.core.gateway.ApiKeys.random()) else updated
         viewModelScope.launch {
             val before = withContext(Dispatchers.IO) { engine.settings() }
-            val needRestart = before.port != updated.port || before.exposeLan != updated.exposeLan
+            // 引擎内部做互斥联动与安全兜底，返回真正生效的设置：
+            //  - 开局域网监听但未设 Key → 拒绝并保持只本机
+            //  - 开局域网监听且仍开着无 Key 调用 → 联动关闭无 Key 调用
+            //  - 打开无 Key 调用 → 联动关闭局域网监听
+            val applied = withContext(Dispatchers.IO) { engine.updateSettings(fixed) }
+            val deniedLan = fixed.exposeLan && !applied.exposeLan
+            val needRestart = before.port != applied.port || before.exposeLan != applied.exposeLan
             val restarting = needRestart && engine.isRunning()
-            withContext(Dispatchers.IO) {
-                engine.updateSettings(updated)
-                if (restarting) {
+            if (restarting) {
+                withContext(Dispatchers.IO) {
                     engine.stop()
                     runCatching { engine.start() }
                 }
             }
-            if (restarting) {
-                _state.value = _state.value.copy(notice = "设置已保存，网关已按新配置重启")
+            val notice = when {
+                autoKey -> "API Key 已自动生成并保存"
+                deniedLan && fixed.apiKey.isBlank() -> "开启局域网监听前先设置 API Key（已保持仅本机）"
+                deniedLan -> "已开启局域网监听，自动关闭了「无 Key 调用」；再点一次可开启"
+                fixed.allowNoKey && before.exposeLan && !applied.exposeLan -> "已打开「无 Key 调用」，自动关闭了局域网监听"
+                restarting -> "设置已保存，网关已按新配置重启"
+                else -> ""
             }
+            _state.value = _state.value.copy(notice = notice)
             refresh()
         }
     }
@@ -1043,6 +1076,13 @@ class AppViewModel(
         if (running != _state.value.running) {
             _state.value = _state.value.copy(running = running)
         }
+    }
+
+    /** 轻量刷新内网穿透状态（不重扫账号/记录）。 */
+    fun refreshI996Status() {
+        val st = runCatching { engine.i996Status() }.getOrNull() ?: return
+        val cur = _state.value
+        if (st != cur.i996Status) _state.value = cur.copy(i996Status = st)
     }
 
 
@@ -1924,6 +1964,33 @@ class AppViewModel(
     fun updateProxySettings(settings: ProxySettings) {
         _state.value = _state.value.copy(proxy = settings)
         viewModelScope.launch { withContext(Dispatchers.IO) { engine.updateProxySettings(settings) } }
+    }
+
+    // ------------------------------------------------------------------ 内网穿透（i996）
+
+    /** 保存内网穿透设置（Token/端口改动时若在运行会自动重连）。 */
+    fun updateI996Settings(settings: I996Settings) {
+        viewModelScope.launch {
+            val g = withContext(Dispatchers.IO) { engine.settings() }
+            // 安全前置：开公网穿透必须已关闭「无 Key 调用」并设置 API Key
+            if (settings.enabled && (g.allowNoKey || g.apiKey.isBlank())) {
+                _state.value = _state.value.copy(
+                    notice = if (g.allowNoKey) "开公网穿透前先关闭「无 Key 调用」并设置 API Key"
+                    else "开公网穿透前先设置 API Key",
+                )
+                refresh()
+                return@launch
+            }
+            _state.value = _state.value.copy(i996 = settings)
+            withContext(Dispatchers.IO) { engine.updateI996Settings(settings) }
+            refresh()
+        }
+    }
+
+    /** 开关内网穿透。 */
+    fun setI996Enabled(enabled: Boolean) {
+        val updated = engine.i996Settings().copy(enabled = enabled)
+        updateI996Settings(updated)
     }
 
     // ------------------------------------------------------------------ 额度包

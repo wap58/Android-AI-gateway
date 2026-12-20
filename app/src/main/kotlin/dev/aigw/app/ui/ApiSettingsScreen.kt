@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -74,12 +76,66 @@ fun ApiSettingsScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> 
                 Text("同时监听局域网", modifier = Modifier.weight(1f))
                 Switch(
                     checked = settings.exposeLan,
-                    onCheckedChange = { viewModel.updateSettings(settings.copy(exposeLan = it)) },
+                    onCheckedChange = { checked ->
+                        if (checked) {
+                            // 互斥联动：开局域网监听必须已设 Key 且关掉「无 Key 调用」
+                            if (settings.apiKey.isBlank()) {
+                                viewModel.notice("开启局域网监听前先设置 API Key")
+                            } else {
+                                viewModel.updateSettings(
+                                    settings.copy(exposeLan = true, allowNoKey = false),
+                                )
+                            }
+                        } else {
+                            viewModel.updateSettings(settings.copy(exposeLan = false))
+                        }
+                    },
+                )
+            }
+            Text(
+                text = "API Key 必填（留空无法保存设置）。开启局域网监听或内网穿透（公网）前，" +
+                    "还必须关闭「无 Key 调用」，否则谁都能调用你的接口。",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (settings.exposeLan && (settings.allowNoKey || settings.apiKey.isBlank())) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+
+        SectionCard(enterIndex = 2) {
+            SectionLabel("API Key")
+            OutlinedTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = { Text("网关鉴权 Key（留空自动生成）") },
+                singleLine = true,
+                trailingIcon = {
+                    TextButton(onClick = { apiKey = dev.aigw.core.gateway.ApiKeys.random() }) {
+                        Text("随机生成")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("无 Key 调用（开启仅限本机使用）", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = settings.allowNoKey,
+                    onCheckedChange = { checked ->
+                        // 互斥联动：打开「无 Key 调用」必须关掉局域网监听（以及公网穿透，由引擎断开）
+                        viewModel.updateSettings(
+                            settings.copy(allowNoKey = checked, exposeLan = if (checked) false else settings.exposeLan),
+                        )
+                    },
                 )
             }
         }
 
-        SectionCard(enterIndex = 2) {
+        SectionCard(enterIndex = 3) {
             SectionLabel("请求体上限")
             Text(
                 text = "长对话（上千轮）会把完整历史塞进请求体，容易撞上限并收到 413。" +
@@ -113,51 +169,7 @@ fun ApiSettingsScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> 
                     )
                 }
             }
-
-            // 保存按钮贴卡片右下角：它是这个卡片的收尾动作，不该夹在输入框和档位之间
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                ChoiceChip(
-                    text = "保存",
-                    selected = false,
-                    onClick = {
-                        val mb = bodyLimit.toIntOrNull()
-                        if (mb == null) {
-                            Toast.makeText(context, "请输入数字", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val fixed = mb.coerceIn(
-                                dev.aigw.core.gateway.MIN_MAX_BODY_MB,
-                                dev.aigw.core.gateway.MAX_MAX_BODY_MB,
-                            )
-                            bodyLimit = fixed.toString()
-                            viewModel.updateSettings(settings.copy(maxRequestBodyMb = fixed))
-                            Toast.makeText(context, "已设为 ${fixed}MB", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                )
-            }
         }
-
-        SectionCard(enterIndex = 3) {
-            SectionLabel("API Key")
-            OutlinedTextField(
-                value = apiKey,
-                onValueChange = { apiKey = it },
-                label = { Text("网关鉴权 Key（留空表示不校验）") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("无 Key 调用", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = settings.allowNoKey,
-                    onCheckedChange = { viewModel.updateSettings(settings.copy(allowNoKey = it)) },
-                )
-            }
-        }
-
         SectionCard(enterIndex = 4) {
             SectionLabel("默认供应商")
             FlowRow(
@@ -241,11 +253,27 @@ fun ApiSettingsScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> 
         SectionCard(enterIndex = 6) {
             OutlineActionButton("保存") {
                 val parsed = port.toIntOrNull()
+                // 留空保存时自动随机生成一个 tyd- 开头的 32 位 Key
+                val wasEmpty = apiKey.trim().isEmpty()
+                val key = apiKey.trim().ifEmpty { dev.aigw.core.gateway.ApiKeys.random() }
+                val mb = bodyLimit.toIntOrNull()
                 if (parsed == null || parsed !in 1024..65535) {
                     viewModel.notice("端口需要在 1024~65535 之间")
+                } else if (mb == null) {
+                    viewModel.notice("请求体上限请输入数字")
                 } else {
-                    viewModel.updateSettings(settings.copy(port = parsed, apiKey = apiKey.trim()))
-                    // 端口/局域网监听变更已由 updateSettings 自动重启生效，这里不再提示「需重启」
+                    val fixedMb = mb.coerceIn(
+                        dev.aigw.core.gateway.MIN_MAX_BODY_MB,
+                        dev.aigw.core.gateway.MAX_MAX_BODY_MB,
+                    )
+                    apiKey = key
+                    bodyLimit = fixedMb.toString()
+                    viewModel.updateSettings(
+                        settings.copy(port = parsed, apiKey = key, maxRequestBodyMb = fixedMb),
+                    )
+                    if (wasEmpty) {
+                        Toast.makeText(context, "已自动生成 API Key", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }

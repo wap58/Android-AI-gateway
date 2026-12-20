@@ -38,6 +38,8 @@ import dev.aigw.core.provider.custom.CustomProvider
 import dev.aigw.core.provider.raccoon.RaccoonProvider
 import dev.aigw.core.provider.trae.TraeProvider
 import dev.aigw.core.store.KeyValueStore
+import dev.aigw.core.tunnel.I996Settings
+import dev.aigw.core.tunnel.I996Tunnel
 import dev.aigw.core.usage.CallLogStore
 import dev.aigw.core.usage.RequestLog
 import dev.aigw.core.usage.StorageAudit
@@ -285,6 +287,15 @@ class GatewayEngine(
     @Volatile
     private var settings: GatewaySettings = settingsRepository.load()
 
+    init {
+        // 旧版本可能存过「监听局域网 + 无 Key 调用」的危险组合：启动前静默收回局域网友好开关
+        val loaded = settings
+        if (loaded.exposeLan && (loaded.allowNoKey || loaded.apiKey.isBlank())) {
+            settings = loaded.copy(exposeLan = false)
+            settingsRepository.save(settings)
+        }
+    }
+
     private val providerSettingsCache = ConcurrentHashMap<String, ProviderSettings>()
 
     /**
@@ -374,6 +385,13 @@ class GatewayEngine(
     @Volatile
     private var proxy: ProxySettings = ProxySettings.fromJson(store.read(ProxySettings.STORE_KEY))
 
+    /** 内网穿透（i996.me）设置：Token、开关与本地端口。 */
+    @Volatile
+    private var i996Settings: I996Settings = I996Settings.load(store)
+
+    /** 内网穿透客户端：常驻一个实例，start/stop 控制。 */
+    private val i996Tunnel: I996Tunnel = I996Tunnel { text -> log(text) }
+
     /** 模型开放名单：独立于 [settings] 存储与保存入口，勾选模型不触发 provider 重载。 */
     @Volatile
     private var modelExposure: ModelExposureSettings = ModelExposureSettings.load(store)
@@ -432,6 +450,17 @@ class GatewayEngine(
     }
 
     init {
+        // 加载时同样执行互斥：局域网监听 + 无 Key/空 Key → 收回局域网；
+        // 无 Key/空 Key + 穿透已启用 → 收回穿透开关（不自动连接）
+        val loaded0 = settings
+        if (loaded0.exposeLan && (loaded0.allowNoKey || loaded0.apiKey.isBlank())) {
+            settings = loaded0.copy(exposeLan = false, allowNoKey = false)
+            settingsRepository.save(settings)
+        }
+        if (i996Settings.enabled && (settings.allowNoKey || settings.apiKey.isBlank())) {
+            i996Settings = i996Settings.copy(enabled = false)
+            store.write(I996Settings.STORE_KEY, i996Settings.toJson().toString())
+        }
         if (registerBuiltins) registerBuiltinProviders(this)
         reloadCustomProviders()
         // 已有豆包签到账号 → 自动同步进 doubaowork 账号池（老用户不必重新贴 Cookie）
@@ -673,6 +702,51 @@ class GatewayEngine(
      */
     fun exposedModels(): List<RoutedModel> = filterExposed(models())
 
+    // ------------------------------------------------------------------ 内网穿透（i996）
+
+    fun i996Settings(): I996Settings = i996Settings
+
+    fun i996Status(): I996Tunnel.Status = i996Tunnel.status()
+
+    /** 状态变化回调（后台线程触发，UI 侧切主线程后刷新）。 */
+    fun setI996StatusListener(listener: ((I996Tunnel.Status) -> Unit)?) {
+        i996Tunnel.onStatus = listener
+    }
+
+    /** 保存设置；若穿透正在运行且 Token/端口有变则按新配置重连。 */
+    fun updateI996Settings(updated: I996Settings) {
+        // 安全闸：开公网穿透必须已关闭「无 Key 调用」并设置 API Key
+        val safe = if (updated.enabled && (settings.allowNoKey || settings.apiKey.isBlank())) {
+            logWarn(
+                if (settings.allowNoKey) "拒绝开启内网穿透：已开启「无 Key 调用」，请先关闭它并设置 API Key"
+                else "拒绝开启内网穿透：请先设置 API Key",
+            )
+            updated.copy(enabled = false)
+        } else updated
+        val prev = i996Settings
+        i996Settings = safe
+        store.write(I996Settings.STORE_KEY, safe.toJson().toString())
+        if (i996Tunnel.status().active && (prev.token != updated.token || prev.localPort != updated.localPort)) {
+            i996Tunnel.restart(safe.token, localPortForTunnel())
+        }
+        if (safe.enabled && !i996Tunnel.status().active) {
+            i996Tunnel.start(safe.token, localPortForTunnel())
+        }
+        if (!safe.enabled && i996Tunnel.status().active) {
+            i996Tunnel.stop()
+        }
+        log(if (safe.enabled) "内网穿透已开启（本地端口 ${localPortForTunnel()}）" else "内网穿透已关闭")
+    }
+
+    /** 开关：true 启动隧道，false 断开。 */
+    fun setI996Enabled(enabled: Boolean) {
+        updateI996Settings(i996Settings.copy(enabled = enabled))
+    }
+
+    /** 实际转发到的本地端口：设置里为 0 时用网关当前监听端口。 */
+    private fun localPortForTunnel(): Int =
+        i996Settings.localPort.takeIf { it in 1..65535 } ?: settings.port
+
     // ------------------------------------------------------------------ 代理
 
     fun proxySettings(): ProxySettings = proxy
@@ -715,14 +789,56 @@ class GatewayEngine(
 
     fun settings(): GatewaySettings = settings
 
-    fun updateSettings(updated: GatewaySettings) {
+    fun updateSettings(updated: GatewaySettings): GatewaySettings {
+        val prev = settings
+        var next = updated
+        var warn: String? = null
+
+        // 互斥规则（2026-12-20 用户定）——按「这次改了哪一个」决定让谁胜出：
+        //   A. 「监听局域网」与「无 Key 调用」天生互斥，不能同时为 true。
+        //   B. 开局域网监听（本次把它从 false 改成 true 且仍开着无 Key）→ 联动关无 Key 调用；
+        //      但开局域网前必须已设 API Key，没设则拒绝开局域网（保持原设置）。
+        //   C. 打开无 Key 调用（本次把它从 false 改成 true）→ 联动关局域网监听。
+        //   D. 启动穿透/开公网前必须已设 Key 且关无 Key；一旦变成无 Key/空 Key，立即断开穿透。
+        val turnedOnLan = !prev.exposeLan && next.exposeLan
+        val turnedOnNoKey = !prev.allowNoKey && next.allowNoKey
+
+        if (turnedOnNoKey) {
+            // 无 Key 调用优先：联动关闭局域网监听
+            if (next.exposeLan) {
+                warn = "已打开「无 Key 调用」，自动关闭「监听局域网」"
+                next = next.copy(exposeLan = false)
+            }
+        } else if (turnedOnLan) {
+            if (next.apiKey.isBlank()) {
+                warn = "开启局域网监听前必须先设置 API Key，已保持仅本机"
+                next = next.copy(exposeLan = false)
+            } else if (next.allowNoKey) {
+                warn = "已开启「监听局域网」，自动关闭「无 Key 调用」"
+                next = next.copy(allowNoKey = false)
+            }
+        }
+        // 兜底：无论哪条路径，两者绝不共存（无 Key 胜出）
+        if (next.exposeLan && next.allowNoKey) {
+            next = next.copy(exposeLan = false)
+        }
+
+        // 公网穿透：无 Key/空 Key 状态下不能开着
+        if ((next.allowNoKey || next.apiKey.isBlank()) && i996Settings.enabled) {
+            warn = (warn?.plus("；") ?: "") + "检测到无 Key/空 Key：已自动关闭内网穿透（公网）"
+            i996Settings = i996Settings.copy(enabled = false)
+            store.write(I996Settings.STORE_KEY, i996Settings.toJson().toString())
+            runCatching { i996Tunnel.stop() }
+        }
+        if (warn != null) logWarn(warn)
         // 值未变时短路：避免每次保存都重建所有 provider 内部客户端
-        if (updated == settings) return
+        if (next == settings) return settings
         val oldCapacity = settings.requestLogCapacity
-        settings = updated
-        settingsRepository.save(updated)
-        if (updated.requestLogCapacity != oldCapacity) requestLog.resize(updated.requestLogCapacity)
+        settings = next
+        settingsRepository.save(next)
+        if (next.requestLogCapacity != oldCapacity) requestLog.resize(next.requestLogCapacity)
         reconfigureProviders()
+        return next
     }
 
     fun providerSettings(id: String): ProviderSettings =
@@ -769,11 +885,16 @@ class GatewayEngine(
     fun start() {
         synchronized(lifecycleLock) {
             if (server != null) return
+            // 安全闸：要监听局域网 / 开公网穿透时，必须已关「无 Key 调用」并设置 API Key
+            exposureGuardReason()?.let { throw IllegalStateException(it) }
             val host = if (settings.exposeLan) null else "127.0.0.1"
             val created = GatewayHttpServer(this, host, settings.port)
             created.start(0, false)
             server = created
             log("网关已启动，监听 ${created.listeningAddress()}")
+            if (i996Settings.enabled && !i996Tunnel.status().active) {
+                i996Tunnel.start(i996Settings.token, localPortForTunnel())
+            }
             startTokenMaintenance()
         }
     }
@@ -838,6 +959,7 @@ class GatewayEngine(
         synchronized(lifecycleLock) {
             server?.stop()
             server = null
+            runCatching { i996Tunnel.stop() }
             requestLog.flush()
             runCatching { checkinLog.flush() }
             log("网关已停止")
@@ -848,7 +970,31 @@ class GatewayEngine(
 
     fun localUrl(): String = "http://127.0.0.1:${settings.port}/v1"
 
-    fun lanUrls(): List<String> = lanAddressProvider.lanAddresses().map { "http://$it:${settings.port}/v1" }
+    /**
+     * 对局域网/公网暴露前的安全前置条件（2026-12-20 用户要求）。
+     *
+     * 监听 0.0.0.0 或开内网穿透时，必须同时满足：
+     *   1. 关闭「无 Key 调用」（allowNoKey=false）
+     *   2. 已设置非空 API Key
+     * 返回 null 表示通过；否则返回可直接展示给用户的拒绝原因。
+     */
+    fun exposureGuardReason(
+        exposeLan: Boolean = settings.exposeLan,
+        i996Enabled: Boolean = i996Settings.enabled,
+        allowNoKey: Boolean = settings.allowNoKey,
+        apiKey: String = settings.apiKey,
+    ): String? {
+        if (!exposeLan && !i996Enabled) return null
+        val where = if (i996Enabled) "内网穿透（公网）" else "监听局域网"
+        if (allowNoKey) return "开启$where 前必须先关闭「无 Key 调用」"
+        if (apiKey.isBlank()) return "开启$where 前必须先设置 API Key"
+        return null
+    }
+
+    /** 局域网地址只在开启「同时监听局域网」时才算有效（开关关闭时绑定的是 127.0.0.1，局域网根本连不上）。 */
+    fun lanUrls(): List<String> =
+        if (!settings.exposeLan) emptyList()
+        else lanAddressProvider.lanAddresses().map { "http://$it:${settings.port}/v1" }
 
     fun status(): GatewayStatus = GatewayStatus(
         running = isRunning(),

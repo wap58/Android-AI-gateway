@@ -166,6 +166,45 @@ class GatewayHttpServerTest {
     }
 
     @Test
+    fun `对外暴露后本机免 Key 与调试端点不再白名单`() {
+        // 内网穿透/局域网暴露时，公网请求会从 127.0.0.1 转进来，不能按「本机」处理
+        withServer(configure = { engine ->
+            engine.updateSettings(engine.settings().copy(apiKey = "secret", allowNoKey = false, exposeLan = true))
+        }) { port ->
+            val creditsNoKey = send(
+                port,
+                "GET /v1/credits HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assertTrue(creditsNoKey.startsWith("HTTP/1.1 401"), creditsNoKey.lineSequence().first())
+
+            val creditsWithKey = send(
+                port,
+                "GET /v1/credits HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
+            )
+            assertTrue(creditsWithKey.startsWith("HTTP/1.1 200"), creditsWithKey.lineSequence().first())
+
+            val dbgLogs = send(
+                port,
+                "GET /v1/dbg/logs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assertTrue(dbgLogs.startsWith("HTTP/1.1 403"), dbgLogs.lineSequence().first())
+        }
+    }
+
+    @Test
+    fun `未暴露时本机调试端点仍可用`() {
+        withServer(configure = { engine ->
+            engine.updateSettings(engine.settings().copy(apiKey = "secret", allowNoKey = false))
+        }) { port ->
+            val dbgLogs = send(
+                port,
+                "GET /v1/dbg/logs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assertTrue(dbgLogs.startsWith("HTTP/1.1 200"), dbgLogs.lineSequence().first())
+        }
+    }
+
+    @Test
     fun `credits 端点返回 providers 列表结构`() {
         withServer { port ->
             val response = send(

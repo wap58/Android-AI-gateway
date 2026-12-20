@@ -13,3 +13,14 @@
 # - com.tencent.qimei.uin.U 是 so 在 JNI_OnLoad 里按类名找的占位类，被混淆/裁剪会导致整个库加载失败
 -keep class com.tencent.qimei.** { *; }
 -dontwarn com.tencent.qimei.**
+
+# i996 SSH 隧道：JSch 按类名反射加载 com.jcraft.jsch.jce.* / bc.* 等实现类，
+# 整包保留；JSch 还引用了可选的 slf4j / log4j / jna / bcprov（未打包，缺类不应导致 R8 报错）
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn org.slf4j.**
+-dontwarn org.apache.logging.log4j.**
+-dontwarn com.sun.jna.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.newsclub.**
+-dontwarn org.ietf.**

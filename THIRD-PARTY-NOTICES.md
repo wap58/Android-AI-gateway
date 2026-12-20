@@ -125,6 +125,14 @@
   SOFTWARE.
   ```
 
+### 5. JSch（mwiede fork）
+
+- 地址：https://github.com/mwiede/jsch
+- 许可证：BSD-3-Clause
+- 用途：i996 内网穿透（免费号）的 SSH 反向隧道客户端，`com.github.mwiede:jsch:0.2.21`。
+  i996 服务端要求 `none` 认证（用户名即 Token），JSch 内置 `UserAuthNone` 正好支持。
+- 未改动其代码；`com.jcraft.jsch.**` 在打包时整包保留（反射加载实现类）。
+
 ## 二、官方文档与官方客户端（非代码借鉴）
 
 | 来源 | 用途 | 位置 |
