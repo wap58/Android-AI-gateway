@@ -207,10 +207,22 @@ class UpdateStore(private val store: KeyValueStore) {
         store.write(KEY_LAST, day.toString())
     }
 
+    /**
+     * 自定义 GitHub 镜像（每行一个，带 `https://` 与结尾 `/`）——空表示用内置默认表。
+     * 更新页可编辑，免得镜像失效后还要改软件。
+     */
+    fun customMirrors(): List<String> =
+        store.read(KEY_MIRRORS).orEmpty().split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun setCustomMirrors(mirrors: List<String>) {
+        store.write(KEY_MIRRORS, mirrors.joinToString("\n"))
+    }
+
     private companion object {
         const val KEY_AUTO = "settings/update.autoCheck"
         const val KEY_CHANNEL = "settings/update.channel"
         const val KEY_LAST = "settings/update.lastCheckEpochDay"
+        const val KEY_MIRRORS = "settings/update.mirrors"
     }
 }
 
@@ -349,6 +361,8 @@ data class AppUiState(
     val floatingNavBar: Boolean = true,
     /** 请求改写设置（别名 / system 追加 / 剥离 think 标签）。 */
     val middleware: dev.aigw.core.gateway.MiddlewareSettings = dev.aigw.core.gateway.MiddlewareSettings(),
+    /** 意图路由（按意图自动选模型）：客户端写 auto 时先分类再改派目标模型。 */
+    val intentRouter: dev.aigw.core.gateway.IntentRouterSettings = dev.aigw.core.gateway.IntentRouterSettings(),
     /** 明暗模式。 */
     val themeMode: ThemeMode = ThemeMode.System,
     /** 页面底色覆盖；null 表示用默认底色。 */
@@ -380,6 +394,8 @@ data class AppUiState(
     val failover: dev.aigw.core.failover.ModelFailoverSettings = dev.aigw.core.failover.ModelFailoverSettings(),
     /** 出网取证记录列表。 */
     val evidences: List<dev.aigw.core.security.OutboundEvidence> = emptyList(),
+    /** 风控提示词替换取证（只展示 system 改写前后）。 */
+    val promptRewriteEvidences: List<dev.aigw.core.security.PromptRewriteEvidence> = emptyList(),
     /** 当前生效的脱敏规则词汇数。 */
     val sanitizerRulesCount: Int = 0,
     val busy: String = "",
@@ -396,6 +412,8 @@ data class AppUiState(
     val autoCheckUpdate: Boolean = true,
     /** 更新通道：公开版 / 测试版。 */
     val updateChannel: UpdateChannel = UpdateChannel.Release,
+    /** 自定义下载镜像（空 = 用内置默认表）。 */
+    val updateCustomMirrors: List<String> = emptyList(),
 ) {
     /** 某个供应商的账号。 */
     fun accountsOf(providerId: String): List<AccountStatus> = accounts.filter { it.providerId == providerId }
@@ -424,7 +442,9 @@ private class Snapshot(
     val i996Status: I996Tunnel.Status,
     val keepAlive: KeepAliveStatus,
     val security: dev.aigw.core.security.SecuritySettings,
+    val intentRouter: dev.aigw.core.gateway.IntentRouterSettings,
     val evidences: List<dev.aigw.core.security.OutboundEvidence>,
+    val promptRewriteEvidences: List<dev.aigw.core.security.PromptRewriteEvidence>,
     val sanitizerRulesCount: Int,
     val modelExposure: dev.aigw.core.gateway.ModelExposureSettings,
     val failover: dev.aigw.core.failover.ModelFailoverSettings,
@@ -449,8 +469,10 @@ class AppViewModel(
             dynamicColor = appearance.dynamicColor(),
             floatingNavBar = appearance.floatingNavBar(),
             middleware = engine.middlewareSettings(),
+            intentRouter = engine.intentRouterSettings(),
             autoCheckUpdate = updateStore.autoCheck(),
             updateChannel = updateStore.channel(),
+            updateCustomMirrors = updateStore.customMirrors(),
             themeMode = appearance.themeMode(),
             // 存储里的非法 HEX 一律回落到默认值，不让坏数据把界面卡死
             backgroundOverride = appearance.backgroundHex()?.let { parseHexColor(it) },
@@ -593,7 +615,9 @@ class AppViewModel(
                     i996Status = engine.i996Status(),
                     keepAlive = KeepAlive.status(app),
                     security = engine.securitySettings(),
+                    intentRouter = engine.intentRouterSettings(),
                     evidences = engine.sanitizer.evidenceList(),
+                    promptRewriteEvidences = engine.promptRewriteEvidences(),
                     sanitizerRulesCount = engine.sanitizer.currentRulesCount(),
                     modelExposure = engine.modelExposureSettings(),
                     failover = engine.failoverSettings(),
@@ -633,7 +657,9 @@ class AppViewModel(
                 i996Status = snapshot.i996Status,
                 keepAlive = snapshot.keepAlive,
                 security = snapshot.security,
+                intentRouter = snapshot.intentRouter,
                 evidences = snapshot.evidences,
+                promptRewriteEvidences = snapshot.promptRewriteEvidences,
                 sanitizerRulesCount = snapshot.sanitizerRulesCount,
                 modelExposure = snapshot.modelExposure,
                 failover = snapshot.failover,
@@ -1125,6 +1151,32 @@ class AppViewModel(
         _state.value = _state.value.copy(evidences = emptyList())
     }
 
+    fun clearPromptRewriteEvidences() {
+        engine.clearPromptRewriteEvidences()
+        _state.value = _state.value.copy(promptRewriteEvidences = emptyList())
+    }
+
+    fun togglePromptRewritePreset(setName: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { engine.togglePromptRewritePreset(setName) }
+            refresh()
+        }
+    }
+
+    fun addPromptRewriteRule(name: String, pattern: String, replacement: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { engine.addPromptRewriteRule(name, pattern, replacement) }
+            refresh()
+        }
+    }
+
+    fun removePromptRewriteRule(rule: dev.aigw.core.security.PromptRule) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { engine.removePromptRewriteRule(rule) }
+            refresh()
+        }
+    }
+
     fun setDynamicColor(enabled: Boolean) {
         _state.value = _state.value.copy(dynamicColor = enabled)
         viewModelScope.launch { withContext(Dispatchers.IO) { appearance.setDynamicColor(enabled) } }
@@ -1151,6 +1203,15 @@ class AppViewModel(
         viewModelScope.launch {
             withContext(Dispatchers.IO) { engine.saveMiddlewareSettings(settings) }
             notice(if (settings.isActive) "请求改写已生效" else "请求改写已关闭")
+        }
+    }
+
+    /** 保存意图路由设置（立即生效；开关打开时 /v1/models 会多列一个 auto 模型）。 */
+    fun updateIntentRouter(settings: dev.aigw.core.gateway.IntentRouterSettings) {
+        _state.value = _state.value.copy(intentRouter = settings)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { engine.saveIntentRouterSettings(settings) }
+            notice(if (settings.isActive) "意图路由已开启：客户端选 auto 即可" else "意图路由已关闭")
         }
     }
 
@@ -2083,6 +2144,19 @@ class AppViewModel(
     }
 
     /**
+     * 保存自定义下载镜像。传空列表 = 恢复内置默认表。
+     * 顺便清掉「今天已检查」：不影响检查更新，但让下一次测速用新地址。
+     */
+    fun setUpdateCustomMirrors(mirrors: List<String>) {
+        val cleaned = mirrors.map { it.trim() }.filter { it.isNotEmpty() }
+        _state.value = _state.value.copy(updateCustomMirrors = cleaned)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { updateStore.setCustomMirrors(cleaned) }
+            notice(if (cleaned.isEmpty()) "已恢复内置镜像" else "已保存 ${cleaned.size} 个自定义镜像")
+        }
+    }
+
+    /**
      * 切换更新通道。
      *
      * 切换后立刻重置「今天已检查」：否则用户在测试版通道上等到明天才会看到预发布版本，
@@ -2161,7 +2235,10 @@ class AppViewModel(
         viewModelScope.launch {
             notice("正在选择最快的下载线路…")
             withContext(Dispatchers.IO) {
-                rankedDownloadUrls = dev.aigw.app.update.ApkUpdater.rankedCandidates(info.apkUrl)
+                rankedDownloadUrls = dev.aigw.app.update.ApkUpdater.rankedCandidates(
+                    info.apkUrl,
+                    _state.value.updateCustomMirrors,
+                )
             }
             beginDownload(info)
         }
@@ -2176,7 +2253,7 @@ class AppViewModel(
     private fun beginDownload(info: UpdateInfo) {
         // 候选地址由 startInAppUpdate 测速后写入（重试时复用，不再重复探测）
         val candidates = rankedDownloadUrls
-            ?: dev.aigw.app.update.ApkUpdater.downloadCandidates(info.apkUrl)
+            ?: dev.aigw.app.update.ApkUpdater.downloadCandidates(info.apkUrl, _state.value.updateCustomMirrors)
         if (downloadAttempt >= candidates.size) {
             notice("所有下载地址都失败了，已打开下载页")
             openReleasePage(info.url)
@@ -2225,7 +2302,7 @@ class AppViewModel(
                         // 镜像挂了就换下一个地址再试，别让用户看到一次失败就结束
                         downloadAttempt++
                         val next = rankedDownloadUrls
-                            ?: dev.aigw.app.update.ApkUpdater.downloadCandidates(info.apkUrl)
+                            ?: dev.aigw.app.update.ApkUpdater.downloadCandidates(info.apkUrl, _state.value.updateCustomMirrors)
                         if (downloadAttempt < next.size) {
                             notice("该地址下载失败（${st.message}），正在换下一个…")
                             beginDownload(info)

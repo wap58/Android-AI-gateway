@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
@@ -39,6 +40,7 @@ fun UpdateScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit)
     val context = LocalContext.current
     // 「项目地址」有两个仓库（本 fork / 上游原项目），让用户自己选
     var showRepoPicker by remember { mutableStateOf(false) }
+    var showMirrorEditor by remember { mutableStateOf(false) }
 
     if (showRepoPicker) {
         AlertDialog(
@@ -170,7 +172,100 @@ fun UpdateScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit)
                 )
             }
         }
+
+        SectionCard(enterIndex = 3) {
+            SectionLabel("下载镜像")
+            val mirrors = state.updateCustomMirrors
+            Text(
+                text = if (mirrors.isEmpty()) {
+                    "当前使用内置镜像（ghproxy.kilvn.com → gh.dpik.top → gh-proxy.com），下载前会并发测速挑最快的一条。"
+                } else {
+                    "当前使用自定义镜像（${mirrors.size} 个）：下载前同样会测速排序。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (mirrors.isNotEmpty()) {
+                mirrors.forEach { m ->
+                    Text(
+                        text = m,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            ActionRow(
+                title = "自定义镜像地址",
+                subtitle = "镜像失效时不用等新版本，在这里直接换",
+                meta = "${mirrors.size} 个",
+            ) { showMirrorEditor = true }
+        }
     }
+
+    if (showMirrorEditor) {
+        MirrorEditorDialog(
+            current = state.updateCustomMirrors,
+            onDismiss = { showMirrorEditor = false },
+            onSave = { list ->
+                viewModel.setUpdateCustomMirrors(list)
+                showMirrorEditor = false
+            },
+            onReset = {
+                viewModel.setUpdateCustomMirrors(emptyList())
+                showMirrorEditor = false
+            },
+        )
+    }
+}
+
+/**
+ * 自定义下载镜像编辑弹窗：每行一个前缀（如 `https://ghproxy.kilvn.com/`）。
+ * 镜像地址是「前缀」形式（下载时直接拼在 GitHub 原始直链前），不是完整替换地址。
+ */
+@Composable
+private fun MirrorEditorDialog(
+    current: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (List<String>) -> Unit,
+    onReset: () -> Unit,
+) {
+    var text by remember { mutableStateOf(current.joinToString("\n")) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("自定义下载镜像") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("镜像前缀（每行一个）") },
+                    minLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "每行一个镜像前缀，示例：\nhttps://ghproxy.kilvn.com/\nhttps://gh.dpik.top/\n" +
+                        "留空保存 = 恢复内置默认镜像。地址必须是 https://github.com/ 开头直链的代理前缀（末尾带 /）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(
+                        text.split('\n').map { it.trim() }.filter { it.isNotEmpty() },
+                    )
+                },
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onReset) { Text("恢复默认") }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
 }
 
 /** 选择器里的一项：标题 + 说明 + 仓库地址。 */

@@ -208,7 +208,13 @@ class DoubaoWorkProvider(
             extra = buildMap {
                 put("desc", s.description)
                 put("price", s.price)
+                // 倍率（对照 All-in 的 multiplier）：0.01x → 0.01，供模型页「倍率 x」与「今日免费」判定
+                rateFromText(s.price)?.let { r ->
+                    put("rate", "x" + trimRate(r))
+                    put("multiplier", trimRate(r))
+                }
                 put("vision", s.imageInput.toString())
+                put("tools", "true")
                 put("reasoning", (s.reasoningLevels.isNotEmpty()).toString())
                 if (s.reasoningLevels.isNotEmpty()) put("reasoningLevels", s.reasoningLevels.joinToString(","))
             },
@@ -236,6 +242,20 @@ class DoubaoWorkProvider(
             ?: return emptyList<ProviderModel>() to botId
         val found = parseModelTree(resp)
         return found to botId
+    }
+
+    /**
+     * 「自动 / 场景 / 情景」模型不是真模型（只是上游按场景路由的占位项，选了以后
+     * 请求体里没有对应的真实模型槽位，会让对话走错路），目录里一律过滤掉。
+     * 判定：id 或 name 命中「自动」「场景」「情景」「智能选择」等，或 key 本身是 `auto`/`9`。
+     */
+    internal fun isSceneOrAutoModel(id: String, name: String, key: String): Boolean {
+        val idl = id.lowercase()
+        val nl = name.lowercase()
+        val kl = key.lowercase()
+        if (kl == "auto" || kl == "9" || idl == "auto" || idl == "fast") return true
+        val markers = listOf("自动", "场景", "情景", "智能选择", "auto")
+        return markers.any { nl.contains(it) || idl.contains(it) }
     }
 
     /** 递归找 `model_item_key` 节点，返回模型列表（对照 `live_catalog.parse_models`）。 */
@@ -266,30 +286,51 @@ class DoubaoWorkProvider(
                             modes.any { it.isJsonPrimitive && it.asString in setOf("3", "office", "creation", "work") }
                         if ((agentMode == null || agentMode == "1") && modeOk) {
                             val id = DoubaoWorkConstants.normalizeModel(key)
-                            val base = known[id]
-                            val extraObj = runCatching {
-                                val e = value.get("model_extra_params")
-                                when {
-                                    e == null || e.isJsonNull -> null
-                                    e.isJsonObject -> e.asJsonObject
-                                    e.isJsonPrimitive -> JsonParser.parseString(e.asString).asJsonObject
-                                    else -> null
-                                }
-                            }.getOrNull()
-                            val window = extraObj?.get("total_window_size")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
-                                ?: base?.contextWindow ?: 0L
-                            if (!out.containsKey(id)) {
-                                out[id] = ProviderModel(
-                                    id = id,
-                                    name = name,
-                                    contextWindow = window,
-                                    extra = buildMap {
+                            if (!isSceneOrAutoModel(id, name, key)) {
+                                val base = known[id]
+                                val extraObj = runCatching {
+                                    val e = value.get("model_extra_params")
+                                    when {
+                                        e == null || e.isJsonNull -> null
+                                        e.isJsonObject -> e.asJsonObject
+                                        e.isJsonPrimitive -> JsonParser.parseString(e.asString).asJsonObject
+                                        else -> null
+                                    }
+                                }.getOrNull()
+                                val window = extraObj?.get("total_window_size")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
+                                    ?: base?.contextWindow ?: 0L
+                                if (!out.containsKey(id)) {
+                                    // ★ 2026-12-21 对照 All-in：倍率在 tag_list[].text 里（「限时优惠 0.01x」「0.80倍」「免费」）
+                                    val tagText = value.get("tag_list")?.takeIf { it.isJsonArray }?.asJsonArray
+                                        ?.mapNotNull { t -> t.takeIf { it.isJsonObject }?.asJsonObject
+                                            ?.get("text")?.takeIf { it.isJsonPrimitive }?.asString }
+                                        ?.joinToString(" ") ?: ""
+                                    val priceDesc = value.get("price_desc")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                                    val extraMap = buildMap {
                                         put("desc", "官方目录发现")
-                                        put("price", value.get("price_desc")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
-                                        put("vision", (base?.imageInput ?: true).toString())
+                                        put("price", priceDesc.ifEmpty { tagText })
+                                        val rate = rateFromText(tagText.ifEmpty { priceDesc })
+                                        if (rate != null) {
+                                            put("rate", "x" + trimRate(rate))
+                                            put("multiplier", trimRate(rate))
+                                            put("rateNote", tagText.ifEmpty { priceDesc })
+                                            if (rate == 0.0) put("rateDiscount", "免费")
+                                        } else if (tagText.contains("免费")) {
+                                            put("rate", "x0")
+                                            put("multiplier", "0")
+                                            put("rateNote", tagText)
+                                        }
+                                        put("vision", "true")
+                                        put("tools", "true")
                                         put("reasoning", "true")
-                                    },
-                                )
+                                    }
+                                    out[id] = ProviderModel(
+                                        id = id,
+                                        name = name,
+                                        contextWindow = window,
+                                        extra = extraMap,
+                                    )
+                                }
                             }
                         }
                     }
@@ -307,7 +348,12 @@ class DoubaoWorkProvider(
 
     override fun resolveModel(requested: String): String {
         val stripped = requested.substringAfterLast('/').trim()
-        return DoubaoWorkConstants.normalizeModel(stripped).ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
+        val normalized = DoubaoWorkConstants.normalizeModel(stripped)
+        // 「自动」不是真模型（场景占位），请求落到默认模型
+        if (normalized.equals("auto", true) || normalized == "9" || normalized.contains("自动")) {
+            return DoubaoWorkConstants.DEFAULT_MODEL
+        }
+        return normalized.ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
     }
 
     // ------------------------------------------------------------------ 原生会话复用
@@ -556,16 +602,28 @@ class DoubaoWorkProvider(
         ).ifEmpty { DoubaoWorkConstants.DEFAULT_MODEL }
         val streaming = req.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
 
-        // 工具桥：tools 非空时把协议段写进 prompt；模型回复按 JSON 信封解析
+        // ★ 2026-12-21 对照 xunianooo/All-in：工具桥改成「整次请求的 JSON 载荷」放进 prompt
+        //   （messages/instructions/tools/tool_choice/parallel_tool_calls），模型按
+        //   `{content, tool_calls:[{name,arguments}]}` 返回。之前是随机 marker 文本规则，
+        //   模型经常不按信封回 → 用户看到「豆包只会聊天、调不动工具」。
         val tools = req.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
         val toolsArr = if (tools != null && tools.size() > 0) tools else null
-        val toolChoice = req.get("tool_choice")?.let {
+        val toolChoiceRaw = req.get("tool_choice")?.let {
             when {
                 it.isJsonPrimitive -> it.asString
                 it.isJsonObject -> it.toString()
                 else -> ""
             }
         }.orEmpty()
+        val toolChoiceName: String = when {
+            toolChoiceRaw.startsWith("{") -> runCatching {
+                JsonParser.parseString(toolChoiceRaw).asJsonObject
+                    .get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            }.getOrDefault("")
+            else -> toolChoiceRaw.trim()
+        }
+        val parallel = req.get("parallel_tool_calls")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: true
         val allowedNames: Set<String> = toolsArr?.let { arr ->
             arr.mapNotNull { el ->
                 el.takeIf { it.isJsonObject }?.asJsonObject
@@ -573,11 +631,23 @@ class DoubaoWorkProvider(
                     ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }
             }.toSet()
         } ?: emptySet()
-        // ★ 2026-12-19：每轮随机 marker（对照 doubao-work-gateway）：固定 {"type":"tool_calls"} 会被
-        //   agent_mode=1 的豆包模型当成自家工具协议 → 去调 shell_execute → 服务端回
-        //   「Function(shell_execute) not found」并写进上下文，之后每轮复述该报错。
-        val toolMarker = if (toolsArr != null) DoubaoWorkProtocol.newToolMarker() else ""
-        val toolInstr = if (toolsArr != null) DoubaoWorkProtocol.toolInstructions(toolsArr, toolChoice, toolMarker) else ""
+        // 每个工具声明的参数名（schema.properties 的键）——模型常把下划线吃掉，收到后按原名改回
+        val toolParams: Map<String, Set<String>> = toolsArr?.let { arr ->
+            val out = LinkedHashMap<String, Set<String>>()
+            for (el in arr) {
+                val fn = el.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val nm = fn.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() } ?: continue
+                val props = fn.get("parameters")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("properties")?.takeIf { it.isJsonObject }?.asJsonObject
+                out[nm] = props?.keySet()?.toSet() ?: emptySet()
+            }
+            out
+        } ?: emptyMap()
+        val toolActive = toolsArr != null && toolChoiceRaw.trim().lowercase() != "none"
+        val toolMarker = ""
+        // 图片：只上传最后一条 user 消息里的图片（对照 All-in lastUserImgs）
+        val imageUrls = DoubaoWorkProtocol.lastUserImages(msgs)
 
         val effort = DoubaoWorkConstants.reasoningEffortOf(
             req.get("reasoning_effort")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
@@ -587,6 +657,20 @@ class DoubaoWorkProvider(
         val spec = DoubaoWorkConstants.BUILTIN_MODELS.firstOrNull { it.id == modelId }
         val botId = catalogs[account.uid]?.botId ?: DoubaoWorkConstants.DEFAULT_BOT_ID
         val workspace = "/tmp/doubaowork/${account.uid.take(24)}"
+        // ★ 图片上传（四步：prepare_upload → ApplyImageUpload → TOS → CommitImageUpload）
+        val attachments = JsonArray()
+        if (imageUrls.isNotEmpty()) {
+            for (url in imageUrls) {
+                try {
+                    attachments.add(DoubaoWorkImage.upload(cred, device, webId, account.uid, url))
+                } catch (e: DoubaoWorkImage.Failure) {
+                    return FailedChatCall(400, e.message ?: "图片上传失败")
+                } catch (e: Exception) {
+                    return FailedChatCall(502, "图片上传失败：" + (e.message ?: e.javaClass.simpleName))
+                }
+            }
+            log("豆包工作图片上传 ${account.nickname}：${attachments.size()} 张，model=$modelId")
+        }
 
         // ★ 原生会话复用（2026-12-19）：同一段对话钉在同一个豆包话题上。
         //   有 tools 的轮次（工具桥）不走复用：上游工具协议是提示词拼的，且工具轮历史
@@ -595,12 +679,57 @@ class DoubaoWorkProvider(
         val modelKey = spec?.upstreamKey ?: modelId
         // ★ 2026-12-19 用户纠正：Minis 的**每一轮**请求都带 tools，之前写「有 tools 不复用」
         //   → 永远新建豆包话题 → 上一句就忘。现在带 tools 也复用同一原生会话（只发新增尾部）。
-        val canReuseNative = true
+        // All-in：带图片的请求不做原生会话复用（图片走 attachment_block 只发本轮）
+        val canReuseNative = imageUrls.isEmpty()
         val sessionKey = sessionKey(account.uid, modelKey, msgs)
         val reused = if (canReuseNative) reserveSession(sessionKey, account.uid, modelKey, msgs) else null
         // 复用：只发新增的那截；否则发完整历史
         val promptMsgs = reused?.second ?: msgs
-        val prompt = DoubaoWorkProtocol.renderPrompt(promptMsgs, toolInstr)
+        // 单条纯文本消息时上游要原文（All-in：simple chat sends raw prompt without wrapper）
+        val singlePlain = promptMsgs.size() == 1 && !toolActive &&
+            (msgs.size() == 1 || msgs.get(0).let { it.isJsonObject && it.asJsonObject.get("role")?.asString == "user" })
+        val hasSystem = msgs.any { m ->
+            val r = m.takeIf { it.isJsonObject }?.asJsonObject?.get("role")?.takeIf { it.isJsonPrimitive }?.asString
+            r == "system" || r == "developer"
+        }
+        val rawPrompt = if (singlePlain && !hasSystem) {
+            msgs.get(0).asJsonObject.get("content")?.let { c ->
+                when {
+                    c.isJsonPrimitive -> c.asString
+                    c.isJsonArray -> c.asJsonArray.mapNotNull { p ->
+                        p.takeIf { it.isJsonObject }?.asJsonObject?.get("text")?.takeIf { it.isJsonPrimitive }?.asString
+                    }.joinToString("\n")
+                    else -> ""
+                }
+            }.orEmpty()
+        } else {
+            DoubaoWorkProtocol.renderPrompt(promptMsgs, "", toolsArr, toolChoiceRaw, parallel)
+        }
+        var prompt = rawPrompt
+        // 超长兜底（对照 All-in）：超过安全阈值就压历史/截单条/裁工具，仍超上限则明确报错
+        if (prompt.length > DoubaoWorkProtocol.SAFE_PROMPT_CHARS) {
+            prompt = DoubaoWorkProtocol.compactPrompt(
+                promptMsgs, "", toolsArr, toolChoiceRaw, parallel,
+                keep = 12, msgLimit = 4000, toolLimit = 24,
+            )
+        }
+        if (prompt.length > DoubaoWorkProtocol.SAFE_PROMPT_CHARS) {
+            prompt = DoubaoWorkProtocol.compactPrompt(
+                promptMsgs, "", toolsArr, toolChoiceRaw, parallel,
+                keep = 6, msgLimit = 2000, toolLimit = 16,
+            )
+        }
+        if (prompt.length > DoubaoWorkProtocol.MAX_PROMPT_CHARS) {
+            return FailedChatCall(
+                400,
+                "对话历史过长（${prompt.length} 字符，豆包上限 ${DoubaoWorkProtocol.MAX_PROMPT_CHARS}）：请精简历史或工具定义后重试",
+            )
+        }
+        if (imageUrls.isNotEmpty()) {
+            if (prompt.isBlank()) prompt = DoubaoWorkProtocol.DEFAULT_IMAGE_PROMPT
+        } else if (prompt.isBlank() && hasSystem) {
+            prompt = ""
+        }
         log(
             "豆包工作对话 ${account.nickname.ifEmpty { account.uid }}：${if (reused != null) "复用会话 " + reused.first.conversationId.take(12) + "（只发新增 ${promptMsgs.size()} 条）" else "新建会话（全量 ${promptMsgs.size()} 条）"} / 模型 $modelKey / tools=${toolsArr?.size() ?: 0}",
         )
@@ -618,6 +747,9 @@ class DoubaoWorkProvider(
             workspace = workspace,
             memoryProfile = spec?.memoryProfile.orEmpty(),
             contextWindow = spec?.contextWindow ?: 0L,
+            attachments = if (attachments.size() > 0) attachments else null,
+            // 复用原生会话时告诉上游「会话里已有多少条消息」（All-in: last_message_index = reuse.messageIndex）
+            lastMessageIndex = if (reused != null) reused.first.count else 0,
         )
 
         val url = DoubaoWorkConstants.BASE + DoubaoWorkConstants.PATH_CHAT + "?" +
@@ -661,9 +793,12 @@ class DoubaoWorkProvider(
             source = conn.inputStream,
             model = modelId,
             allowedNames = allowedNames,
-            toolBridge = toolsArr != null,
+            toolBridge = toolActive,
             toolMarker = toolMarker,
             onClose = { conn.disconnect() },
+            toolChoice = toolChoiceName,
+            parallel = parallel,
+            toolParams = toolParams,
         )
         // ★ 流跑完（upstream 回了 ack_client_meta 的 conversation_id）就把会话记下来：
         //   下一轮同一段对话直接复用这个豆包话题，只发新增消息。
@@ -914,6 +1049,26 @@ class DoubaoWorkProvider(
     companion object {
         /** 测试入口：解析额度响应（[readQuota] 是 internal）。 */
         fun readQuotaForTest(resp: JsonObject): CreditInfo? = DoubaoWorkProvider().readQuota(resp)
+
+        /** 从标签/价格文案读倍率（「限时优惠 0.01x」「0.80倍」「０．８０倍」）；读不到返回 null。 */
+        internal fun rateFromText(raw: String?): Double? {
+            val text = raw.orEmpty()
+                .replace('０', '0').replace('１', '1').replace('２', '2').replace('３', '3').replace('４', '4')
+                .replace('５', '5').replace('６', '6').replace('７', '7').replace('８', '8').replace('９', '9')
+                .replace('．', '.').replace('ｘ', 'x').replace('Ｘ', 'X')
+            for (re in listOf(
+                Regex("""(\d+(?:\.\d+)?)\s*[xX×]"""),
+                Regex("""(\d+(?:\.\d+)?)\s*倍"""),
+            )) {
+                val m = re.find(text) ?: continue
+                val v = m.groupValues[1].toDoubleOrNull()
+                if (v != null && v.isFinite() && v >= 0) return v
+            }
+            return null
+        }
+
+        internal fun trimRate(v: Double): String =
+            if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString().trimEnd('0').trimEnd('.')
 
         const val ID = "doubaowork"
         /** 原生会话缓存 TTL（对照参考实现 native_sessions ttl=1800s）。 */

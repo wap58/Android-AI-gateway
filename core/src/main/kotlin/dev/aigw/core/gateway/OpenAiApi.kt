@@ -7,6 +7,16 @@ import dev.aigw.core.provider.RoutedModel
 /** OpenAI 兼容层的报文拼装。 */
 internal object OpenAiApi {
 
+    /**
+     * 能力标记的取值判定。
+     *
+     * 目录写入方的口径有两种：Trae/Loomy 写 `1`，WorkBuddy/Marvis/豆包写 `true`。
+     * 只认其中一种会让另一家的模型在 /v1/models 里能力全为 false —— 客户端因此根本不发 tools、
+     * 不显示「识图」（Minis 端就得手动开开关）。
+     */
+    private fun flag(value: String?): Boolean =
+        value == "1" || value.equals("true", ignoreCase = true)
+
     fun errorBody(code: String, message: String): String = JsonObject().apply {
         add("error", JsonObject().apply {
             addProperty("message", message)
@@ -33,6 +43,23 @@ internal object OpenAiApi {
                 addProperty("created", CREATED)
                 addProperty("owned_by", routed.providerId)
                 if (routed.model.contextWindow > 0) addProperty("context_length", routed.model.contextWindow)
+                // 标准化的能力位（extra 里各家自由 KV，只输出这四项，私有字段不外泄）
+                val ex = routed.model.extra
+                addProperty(
+                    "supports_reasoning",
+                    flag(ex["reasoning"]) || flag(ex["supports_reasoning"]),
+                )
+                addProperty(
+                    "supports_tools",
+                    flag(ex["tools"]) || flag(ex["tool_call"]) || flag(ex["toolcall"]) ||
+                        flag(ex["supports_tools"]) || flag(ex["function_calling"]),
+                )
+                addProperty(
+                    "supports_vision",
+                    flag(ex["vision"]) || flag(ex["image"]) || flag(ex["attachment"]) ||
+                        flag(ex["supports_vision"]),
+                )
+                addProperty("supports_audio", flag(ex["audio"]) || flag(ex["supports_audio"]))
             })
         }
         return JsonObject().apply {

@@ -16,24 +16,25 @@ class LoomyChatClient(
 
     /** 发起一次流式对话，返回尚未读取的连接。 */
     fun openStream(account: LoomyAccount, body: String): LoomyStreamCall {
-        val headers = mapOf(
-            "Accept" to "application/json",
-            "Content-Type" to "application/json",
-            "Authorization" to "Bearer ${account.session}",
-            LoomyConstants.TOKEN_HEADER to account.session,
-            LoomyConstants.TRACEPARENT_HEADER to LoomyTrace.newTraceparent(),
-            LoomyConstants.VERSION_HEADER to clientVersion,
-            // 官方客户端会带这三个头（用客户端自带的调试反代导出真实请求得到）：
-            // `invokeorigin` 区分用户主动/后台子调用，`chatid`/`msgid` 用于服务端会话归因。
-            LoomyConstants.INVOKE_ORIGIN_HEADER to "user",
-            // `chatid`/`msgid` 是**可选的计费归因头**（官方逆向文档：Optional attribution headers,
-            // used for points bookkeeping server-side），不是前缀缓存的分桶键。
-            // 2.11.0 曾把 chatid 改成「同会话稳定」，随后出现偶发 HTTP 409：
-            // 稳定的 chatid + 每请求换新的 msgid 会被上游当成同一个对话里的并发/重放，
-            // 而官方客户端每个请求的 chatid 都是新的。这里恢复「每请求唯一」。
-            LoomyConstants.CHAT_ID_HEADER to "chat-${LoomyTrace.newUuid()}",
-            LoomyConstants.MESSAGE_ID_HEADER to "msg-${LoomyTrace.newUuid()}",
-        )
+        val msgId = "msg-${LoomyTrace.newUuid()}"
+        val headers = buildMap {
+            put("Accept", "application/json")
+            // 必须带 charset=utf-8：上游对无 charset 的 body 按 GBK 解码 → 中文乱码。
+            put("Content-Type", LoomyConstants.JSON_CHARSET_CONTENT_TYPE)
+            put("Authorization", "Bearer ${account.session}")
+            put(LoomyConstants.TOKEN_HEADER, account.session)
+            put(LoomyConstants.TRACEPARENT_HEADER, LoomyTrace.newTraceparent())
+            // Loomy 2.0 客户端身份头（2026-12-03 起不带身份头的 chat 请求不再得到回复）
+            put(LoomyConstants.CLIENT_ID_HEADER, LoomyConstants.CLIENT_ID_VALUE)
+            put(LoomyConstants.KERNEL_HEADER, LoomyConstants.KERNEL_VALUE)
+            LoomyIdentity.deviceIdFor(account.uid)?.let { put(LoomyConstants.DEVICE_ID_HEADER, it) }
+            // `invokeorigin` 区分用户主动/后台子调用
+            put(LoomyConstants.INVOKE_ORIGIN_HEADER, "user")
+            // chatid / msgid 每请求唯一（稳定的 chatid 配新 msgid 会被上游当成重放 → 偶发 409）
+            put(LoomyConstants.CHAT_ID_HEADER, "chat-${LoomyTrace.newUuid()}")
+            put(LoomyConstants.MESSAGE_ID_HEADER, msgId)
+            put(LoomyConstants.TURN_ID_HEADER, msgId)
+        }
         return openStreamCall("$apiBase${LoomyConstants.PATH_CHAT_COMPLETIONS}", headers, body)
     }
 }

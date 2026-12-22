@@ -6,6 +6,7 @@ import com.google.gson.JsonParser
 import dev.aigw.core.pool.AccountPool
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.pool.PoolSummary
+import dev.aigw.core.provider.ChatCall
 import dev.aigw.core.provider.ACTION_CHECKIN
 import dev.aigw.core.provider.AuthKind
 import dev.aigw.core.provider.CreditInfo
@@ -262,9 +263,121 @@ class GatewayEngine(
     }
 
     fun middleware(): MiddlewareChain = middlewareChain
+
+    // ------------------------------------------------------------------ 意图路由
+
+    @Volatile
+    private var intentRouterSettings: IntentRouterSettings = IntentRouterSettings.fromJson(store.read(IntentRouterSettings.STORE_KEY))
+
+    /** 意图路由设置（界面读写用）。 */
+    fun intentRouterSettings(): IntentRouterSettings = intentRouterSettings
+
+    fun saveIntentRouterSettings(settings: IntentRouterSettings) {
+        intentRouterSettings = settings
+        store.write(IntentRouterSettings.STORE_KEY, settings.toJson().toString())
+        log(
+            if (settings.isActive) {
+                "意图路由已更新（分类器=${settings.classifierModel}，意图 ${settings.intents.size} 类，兜底=${settings.fallbackModel.ifEmpty { "auto" }}）"
+            } else {
+                "意图路由已关闭"
+            },
+        )
+    }
+
+    /**
+     * 用分类器判本轮意图，返回意图名；失败/超时/不认返回 null（调用方走兜底）。
+     *
+     * 这里只做一次非流式调用：超时短（[INTENT_CLASSIFY_TIMEOUT_MS]）、不换号重试
+     * （分类只为省钱提速，拿用户的等待时间换它不值），失败就回 null。
+     */
+    fun classifyIntent(settings: IntentRouterSettings, chatBody: String): String? {
+        val intents = settings.intentNames()
+        if (intents.isEmpty()) return null
+        val classifier = settings.classifierModel.trim()
+        if (classifier.isEmpty()) return null
+        val route = resolveRoute(classifier) ?: return null
+        val provider = registry.get(route.providerId) ?: return null
+        val picked = pickAccount(route.providerId, region = route.region) ?: return null
+        // 和正常请求路径一致：临期凭证先刷（拿过期 token 打分类器会 401 → 白走兜底）
+        val account = freshAccount(provider, picked)
+        val userText = IntentRouting.lastUserText(chatBody).trim()
+        if (userText.isEmpty()) return null
+        val prompt = IntentRouting.classifierPrompt(intents, userText)
+        val body = JsonObject().apply {
+            addProperty("model", provider.resolveModel(route.model))
+            addProperty("stream", false)
+            // 不指定 max_tokens：上游对它有下限（1 会被 DeepSeek/CodeBuddy 以 11133 拒），
+            // 分类器只需一个意图词，让它自然停即可；超时由看门狗兜底
+            addProperty("temperature", 0)
+            add("messages", com.google.gson.JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    addProperty("content", prompt)
+                })
+            })
+        }.toString()
+
+        // 同一条账号/全局并发闸门：分类调用也是真实打上游，不能绕过限额（单账号供应商会被双倍占满）
+        val gate = try {
+            concurrencyGate.tryAcquire("${route.providerId}/${account.uid}")
+        } catch (e: Exception) {
+            logWarn("意图分类取并发许可失败（${settings.classifierModel}）：${e.message}")
+            null
+        }
+        if (gate == null) {
+            logWarn("意图分类跳过：并发已达上限（${settings.classifierModel}），直接走兜底")
+            return null
+        }
+        // 超时保护：放在拿到并发许可之后——tryAcquire 本身可能等 queueTimeoutMs，
+        // 先起表会在等许可期间就「过期」（那时 callRef 还是 null，看门狗什么也关不掉 → 之后 openChat 无超时）。
+        val callRef = java.util.concurrent.atomic.AtomicReference<ChatCall?>(null)
+        val expired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val watchdog = scheduler.schedule(
+            {
+                expired.set(true)
+                runCatching { callRef.get()?.close() }
+            },
+            INTENT_CLASSIFY_TIMEOUT_MS,
+            TimeUnit.MILLISECONDS,
+        )
+        val call = try {
+            provider.openChat(account, body).also {
+                callRef.set(it)
+                // 看门狗在 openChat 返回前就响了（callRef 还是 null，没关到）：这里补关
+                if (expired.get()) runCatching { it.close() }
+            }
+        } catch (e: Exception) {
+            watchdog.cancel(false)
+            runCatching { gate.release() }
+            logWarn("意图分类调用失败（${settings.classifierModel}）：${e.message}")
+            return null
+        }
+        try {
+            if (call.status !in 200..299 || call.failure != null) {
+                logWarn("意图分类上游拒绝（${settings.classifierModel}）：HTTP ${call.status}")
+                return null
+            }
+            val text = call.aggregated ?: call.stream?.let { dev.aigw.core.provider.OpenAiSseAggregator.aggregate(it, route.model) }
+            val content = if (text.isNullOrBlank()) "" else IntentRouting.chatContent(text)
+            return IntentRouting.parseIntent(content, intents)
+        } catch (e: Exception) {
+            logWarn("意图分类解析失败（${settings.classifierModel}）：${e.message}")
+            return null
+        } finally {
+            watchdog.cancel(false)
+            runCatching { call.close() }
+            runCatching { gate.release() }
+        }
+    }
     val registry = ProviderRegistry()
 
     val sanitizer = dev.aigw.core.security.RequestSanitizer(nowMillis)
+
+    /** 本地隐私脱敏（请求出网前把 Key/邮箱/手机号/身份证/银行卡换成占位符，响应回来还原）。 */
+    val privacyRedactor = dev.aigw.core.security.PrivacyRedactor()
+
+    /** 风控提示词替换（改写 system 轨里会被上游当成反代特征的固定句式）。 */
+    val promptRewriter = dev.aigw.core.security.PromptRiskRewriter(nowMillis)
     val rateLimiter = dev.aigw.core.security.AccountRateLimiter(nowMillis)
 
     @Volatile
@@ -470,6 +583,11 @@ class GatewayEngine(
         }
         installProxy()
         sanitizer.reloadPipeline(securitySettings.extraWords)
+        promptRewriter.reload(
+            securitySettings.effectivePromptPresets(),
+            securitySettings.promptRewriteRules,
+            securitySettings.promptRewriteDisabledRules.toSet(),
+        )
         lastAutoPurgeDay = nowMillis() / DAY_MILLIS
         if (preloadCallLogs) {
             runCatching { purgeExpiredRecords() }
@@ -646,8 +764,61 @@ class GatewayEngine(
         securitySettings = updated
         store.write(dev.aigw.core.security.SecuritySettings.STORE_KEY, updated.toJson().toString())
         sanitizer.reloadPipeline(updated.extraWords)
-        log("安全防护设置已更新（脱敏=${if (updated.sanitizeEnabled) "开启" else "关闭"}，限速=${updated.minIntervalMillis}ms，抖动=${updated.jitterMillis}ms）")
+        promptRewriter.reload(
+            updated.effectivePromptPresets(),
+            updated.promptRewriteRules,
+            updated.promptRewriteDisabledRules.toSet(),
+        )
+        log(
+            "安全防护设置已更新（脱敏=${if (updated.sanitizeEnabled) "开启" else "关闭"}，" +
+                "隐私脱敏=${if (updated.privacyRedactionEnabled) "开启" else "关闭"}，" +
+                "提示词替换=${if (updated.promptRewriteEnabled) "开启（${promptRewriter.currentRulesCount()} 条规则）" else "关闭"}，" +
+                "限速=${updated.minIntervalMillis}ms，抖动=${updated.jitterMillis}ms）",
+        )
     }
+
+    /** 风控提示词替换的取证记录（只读快照）。 */
+    fun promptRewriteEvidences(): List<dev.aigw.core.security.PromptRewriteEvidence> =
+        promptRewriter.evidenceList()
+
+    fun clearPromptRewriteEvidences() = promptRewriter.clearEvidence()
+
+    /** 切换某个内置规则预设的开关。 */
+    fun togglePromptRewritePreset(setName: String) {
+        val cur = securitySettings.effectivePromptPresets()
+        val next = if (setName in cur) cur - setName else cur + setName
+        updateSecuritySettings(securitySettings.copy(promptRewritePresets = next.toList()))
+    }
+
+    /** 新增（或覆盖同名）一条自定义替换规则。 */
+    fun addPromptRewriteRule(name: String, pattern: String, replacement: String) {
+        val p = pattern.trim()
+        if (p.isEmpty()) return
+        val n = name.trim().ifEmpty { dev.aigw.core.security.PromptRiskRewriter.CUSTOM_SET }
+        val rest = securitySettings.promptRewriteRules.filterNot { it.name == n && it.pattern == p }
+        updateSecuritySettings(
+            securitySettings.copy(
+                promptRewriteRules = rest + dev.aigw.core.security.PromptRule(n, p, replacement),
+            ),
+        )
+    }
+
+    /** 删除自定义规则（内置规则不能删，只能关闭对应预设）。 */
+    fun removePromptRewriteRule(rule: dev.aigw.core.security.PromptRule) {
+        val next = securitySettings.promptRewriteRules.filterNot { it == rule }
+        if (next.size == securitySettings.promptRewriteRules.size) {
+            // 内置规则：记入 disabled 列表
+            updateSecuritySettings(
+                securitySettings.copy(
+                    promptRewriteDisabledRules = securitySettings.promptRewriteDisabledRules + rule.name,
+                ),
+            )
+            return
+        }
+        updateSecuritySettings(securitySettings.copy(promptRewriteRules = next))
+    }
+
+    fun promptRewriteRulesCount(): Int = promptRewriter.currentRulesCount()
 
     /** 重新加载脱敏处理链与规则词表。 */
     fun reloadSanitizerPipeline(): Int {
@@ -2763,6 +2934,9 @@ class GatewayEngine(
          * 检查时「6 小时内要过期的」都先刷掉，避免 token 在两次检查之间悄悄过期。
          */
         const val TOKEN_MAINTENANCE_INTERVAL_MINUTES = 60L
+
+        /** 意图分类调用的最长等待（毫秒）：到点就关连接、走兜底，不拖首字。 */
+        const val INTENT_CLASSIFY_TIMEOUT_MS = 3000L
 
         /** 详细日志单条上限：环形日志每条都全量展示，太长会淹没其它日志。 */
         const val VERBOSE_LINE_LIMIT = 1500

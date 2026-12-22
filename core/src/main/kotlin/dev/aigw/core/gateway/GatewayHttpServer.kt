@@ -1,5 +1,6 @@
 package dev.aigw.core.gateway
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dev.aigw.core.provider.ChatCall
@@ -38,15 +39,17 @@ class GatewayHttpServer(
     port: Int,
 ) : NanoHTTPD(host, port) {
 
+    /** 有界线程池：在途/排队数供 /metrics 与 /v1/health 读取。 */
+    private val asyncRunner = BoundedAsyncRunner(onReject = { engine.logWarn(it) })
+
     init {
         // 默认的 thread-per-request 无上限也无排队：慢客户端（建连后不发数据）会把线程顶到内存上限，
         // 表现为整机卡死而不是报错。换有界线程池——线程封顶、超出进有界队列、队列也满才拒绝。
-        setAsyncRunner(
-            BoundedAsyncRunner(
-                onReject = { engine.logWarn(it) },
-            ),
-        )
+        setAsyncRunner(asyncRunner)
     }
+
+    /** 当前「在途 / 排队」请求数。 */
+    fun queueSnapshot(): Pair<Int, Int> = asyncRunner.snapshot()
 
     fun listeningAddress(): String = (hostname ?: "0.0.0.0") + ":" + listeningPort
 
@@ -70,6 +73,13 @@ class GatewayHttpServer(
                 session.method == NanoHTTPD.Method.OPTIONS -> run { drainBody(session); preflight() }
                 session.method == NanoHTTPD.Method.POST && uri == "/v1/chat/completions" -> chatCompletions(session)
                 session.method == NanoHTTPD.Method.GET && uri == "/v1/models" -> models(session)
+                // 可观测内部 API：均只给本机（凭据信息与账号昵称不外泄到局域网）
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/health" -> health(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/route" -> routePreview(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/usage" -> usageSummary(session)
+                session.method == NanoHTTPD.Method.GET && uri == "/v1/usage/requests" -> usageRequests(session)
+                // Prometheus 拉取端点：只给本机（与 /v1/health 同权限，不向局域网暴露）
+                session.method == NanoHTTPD.Method.GET && uri == "/metrics" -> metrics(session)
                 // 临时：手动触发供应商动作（测试成长任务用，发版前删除）
                 session.method == NanoHTTPD.Method.POST && uri == "/v1/act" -> dbgAction(session)
                 // 临时：看某个账号的成长任务原始清单
@@ -128,7 +138,20 @@ class GatewayHttpServer(
     private fun models(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         if (!authorized(session)) return unauthorized(session)
         // 只对外暴露开放名单内的模型（未启用过滤时等价于全量）
-        return json(200, OpenAiApi.modelList(engine.exposedModels()))
+        val base = OpenAiApi.modelList(engine.exposedModels())
+        // 意图路由开启时多列一个虚拟模型 `auto`（裸 id，不带前缀）：客户端只需选它，
+        // 网关按意图改派到映射的目标模型
+        if (!engine.intentRouterSettings().isActive) return json(200, base)
+        val obj = runCatching { JsonParser.parseString(base).asJsonObject }.getOrNull() ?: return json(200, base)
+        obj.getAsJsonArray("data")?.add(JsonObject().apply {
+            addProperty("id", dev.aigw.core.gateway.IntentRouterSettings.AUTO_MODEL_ID)
+            addProperty("name", "自动（按意图选模型）")
+            addProperty("display_name", "自动（按意图选模型）")
+            addProperty("object", "model")
+            addProperty("created", OpenAiApi.CREATED)
+            addProperty("owned_by", "auto")
+        })
+        return json(200, obj.toString())
     }
 
     /** 聚合额度与配额查询端点：包含各供应商剩余额度及 Antigravity 的四个进度条指标。 */
@@ -542,9 +565,29 @@ class GatewayHttpServer(
             runCatching { chain.apply(ctx, peek) }.getOrNull()
         }
         val effectiveBody = rewritten?.toString() ?: body
-        val effectiveModel = rewritten?.get("model")?.asString?.takeIf { it.isNotBlank() } ?: requestedModel
+        var effectiveModel = rewritten?.get("model")?.asString?.takeIf { it.isNotBlank() } ?: requestedModel
         if (rewritten != null && effectiveBody != body) {
             log("请求改写生效：model=$requestedModel → $effectiveModel")
+        }
+
+        // 意图路由（按意图自动选模型）：客户端写 `auto` 时，先用一个便宜的分类器判意图，
+        // 再把模型名换成该类映射的目标模型。分类失败/超时/不认 一律落到兜底模型。
+        // 只认裸 `auto`（或 `models/auto`），显式写了 `provider/model` 的不动。
+        val intentCfg = engine.intentRouterSettings()
+        if (intentCfg.isActive && isAutoModel(effectiveModel)) {
+            val intentStart = System.currentTimeMillis()
+            val intent = runCatching { engine.classifyIntent(intentCfg, effectiveBody) }.getOrNull()
+            val target = intent?.let { intentCfg.intents[it]?.trim() }?.takeIf { it.isNotEmpty() }
+                ?: intentCfg.fallbackModel.ifEmpty { "" }
+            if (target.isNotEmpty()) {
+                effectiveModel = target
+                log(
+                    "意图路由：${intentModelLabel(intent)} → $target（分类耗时 ${System.currentTimeMillis() - intentStart}ms，" +
+                        "model=${intentCfg.classifierModel.ifEmpty { "未配分类器" }}）",
+                )
+            } else {
+                log("意图路由未命中（分类=${intent ?: "无"}），按原模型 auto 继续")
+            }
         }
 
         val primaryRoute = engine.resolveRoute(effectiveModel) ?: run {
@@ -577,7 +620,7 @@ class GatewayHttpServer(
         val failoverCfg = engine.failoverSettings()
         if (engine.verboseLogging()) {
             log("收到请求 /v1/chat/completions：model=$requestedModel stream=$streaming，已解析路由 ${primaryRoute.providerId}/${primaryRoute.model}")
-            engine.logVerbose("请求原文", body)
+            engine.logVerbose("请求原文", redactForLog(body))
         }
 
         // 首选路由优先；失败后做同款模型 Failover
@@ -588,7 +631,9 @@ class GatewayHttpServer(
         // 内部会 flush 各供应商的模型目录（网络调用），放在 failover 循环里反复解析会让每次换家都多打一轮上游。
         var cachedCandidates: List<Route>? = null
         fun candidateRoutes(): List<Route> =
-            cachedCandidates ?: engine.resolveCandidateRoutes(requestedModel).also { cachedCandidates = it }
+            // 用 effectiveModel（已含请求改写/意图路由改派）而非 requestedModel：
+            // 否则 failover 会按客户端的原始名（如别名、auto）去找候选，找不到同款模型的供应商
+            cachedCandidates ?: engine.resolveCandidateRoutes(effectiveModel).also { cachedCandidates = it }
 
         // 循环级许可兜底：异常沿着存盘/日志等调用逃逸出循环时（如加密存储写失败），
         // 各分支的显式 release 来不及执行；Handle.release 幂等，这里重复释放无副作用。
@@ -639,6 +684,9 @@ class GatewayHttpServer(
             val secSettings = engine.securitySettings()
             // 反审核脱敏：仅改写 system 消息内的敏感词（注入零宽空格），完全不触碰 user 输入
             val sanitized = engine.sanitizer.sanitizeOpenAiBody(prepared, resolvedModel, secSettings.sanitizeEnabled)
+            // 本地隐私脱敏：出网前把 API Key / 邮箱 / 手机号 / 身份证 / 银行卡换成占位符，响应回来后还原
+            val (outbound, privacySession) =
+                engine.privacyRedactor.redactOpenAiBody(sanitized, secSettings.privacyRedactionEnabled)
             // 到这里的耗时全是本地算的（读 body / JSON 解析 / 改 model / 脱敏）
             val preprocessMs = System.currentTimeMillis() - preprocessStart
 
@@ -681,7 +729,7 @@ class GatewayHttpServer(
 
                 if (engine.verboseLogging()) {
                     log("第 $attempt 次选号（$providerId）：${picked.nickname.ifEmpty { picked.uid }}，发送模型 $resolvedModel")
-                    engine.logVerbose("转发内容", sanitized)
+                    engine.logVerbose("转发内容", outbound)
                 }
 
                 var account = picked
@@ -721,13 +769,23 @@ class GatewayHttpServer(
 
                 val attemptStart = System.currentTimeMillis()
                 attemptedUpstream = true
+                // 风控提示词替换：改写系统轨里会被上游当成反代特征的句子（只改 system/developer）
+                val rewrittenOutbound = engine.promptRewriter.rewriteOpenAiBody(
+                    outbound,
+                    currentRoute.providerId,
+                    resolvedModel,
+                    secSettings.promptRewriteEnabled,
+                )
+                if (engine.verboseLogging() && rewrittenOutbound != outbound) {
+                    engine.logVerbose("风控替换", rewrittenOutbound)
+                }
                 val call: ChatCall = try {
                     // 频道分组（ChannelGroupSupport）：channel 非空时走该频道的通路
                     val ch = currentRoute.channel
                     if (ch != null && provider is dev.aigw.core.provider.ChannelGroupSupport) {
-                        provider.openChatInChannel(account, sanitized, ch)
+                        provider.openChatInChannel(account, rewrittenOutbound, ch)
                     } else {
-                        provider.openChat(account, sanitized)
+                        provider.openChat(account, rewrittenOutbound)
                     }
                 } catch (e: Exception) {
                     val elapsed = System.currentTimeMillis() - attemptStart
@@ -898,7 +956,7 @@ class GatewayHttpServer(
                     val sse = OpenAiSseAggregator.completionAsSse(aggregated).byteInputStream(Charsets.UTF_8)
                     // 非流式包 SSE：上游响应已读入内存，许可在这里释放即可
                     gateHandle.release()
-                    return streamResponse(sse, call, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, preprocessMs = preprocessMs)
+                    return streamResponse(sse, call, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, preprocessMs = preprocessMs, privacySession = privacySession)
                 }
 
                 if (streaming) {
@@ -917,7 +975,8 @@ class GatewayHttpServer(
                     pendingGate = null
                     return streamResponse(stream, call, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, preprocessMs = preprocessMs,
                         onFinished = { gateHandle.release() },
-                        onStreamFailure = { cb.recordFailure() })
+                        onStreamFailure = { cb.recordFailure() },
+                        privacySession = privacySession)
                 }
 
                 if (aggregated != null) {
@@ -926,7 +985,7 @@ class GatewayHttpServer(
                         engine.logVerbose("返回原文", aggregated)
                     }
                     gateHandle.release()
-                    return aggregatedResponse(aggregated, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status)
+                    return aggregatedResponse(aggregated, currentRoute.providerId, transparentModel, account.uid, account.nickname, startedAt, body, call.status, privacySession = privacySession)
                 }
 
                 call.close()
@@ -999,6 +1058,49 @@ class GatewayHttpServer(
 
     // ------------------------------------------------------------------ 响应
 
+    /** 流式文本里会带占位符的字段（按字段各自维护一个还原器：占位符可能被切在两个 chunk 之间）。 */
+    private val STREAM_TEXT_FIELDS = listOf("content", "reasoning_content", "reasoning")
+
+    /**
+     * 流式隐私还原：只改 `data:` 行里的文本增量，其它行原样透传。
+     * 占位符可能被上游切在两个 chunk 之间，所以按字段各维护一个 [PrivacyRedactor.StreamingRestorer]。
+     */
+    private fun restoreStreamLine(
+        line: String,
+        session: dev.aigw.core.security.PrivacyRedactor.Session,
+        restorers: MutableMap<String, dev.aigw.core.security.PrivacyRedactor.StreamingRestorer>,
+    ): String {
+        if (!line.startsWith("data:")) return line
+        val payload = line.removePrefix("data:").trim()
+        if (payload.isEmpty() || payload == "[DONE]") return line
+        val obj = runCatching { JsonParser.parseString(payload).asJsonObject }.getOrNull() ?: return line
+        var changed = false
+        obj.arrayOrNull("choices")?.forEach { element ->
+            val delta = element.asObjectOrNull()?.objOrNull("delta") ?: return@forEach
+            for (key in STREAM_TEXT_FIELDS) {
+                val text = delta.stringOrNull(key) ?: continue
+                val restorer = restorers.getOrPut(key) { engine.privacyRedactor.restorerFor(session) }
+                val restored = restorer.feed(text)
+                if (restored != text) {
+                    delta.addProperty(key, restored)
+                    changed = true
+                }
+            }
+        }
+        return if (changed) "data: " + obj.toString() else line
+    }
+
+    /** 把流结束时攒下的还原尾巴包成一帧 OpenAI 增量。 */
+    private fun streamTailFrame(field: String, text: String): String = JsonObject().apply {
+        add("choices", JsonArray().apply {
+            add(JsonObject().apply {
+                addProperty("index", 0)
+                add("delta", JsonObject().apply { addProperty(field, text) })
+                addProperty("finish_reason", null as String?)
+            })
+        })
+    }.toString()
+
     /** 流式：逐行透传上游已转好的 OpenAI SSE，同时抽取 usage 用于记录；[onFinished] 在流结束后回调一次。 */
     private fun streamResponse(
         stream: InputStream,
@@ -1013,6 +1115,8 @@ class GatewayHttpServer(
         preprocessMs: Long = 0L,
         onFinished: () -> Unit = {},
         onStreamFailure: () -> Unit = {},
+        privacySession: dev.aigw.core.security.PrivacyRedactor.Session =
+            dev.aigw.core.security.PrivacyRedactor.Session.EMPTY,
     ): NanoHTTPD.Response {
         val id = newCompletionId()
         // 上游计时起点：从这里到流全部结束，尽量贴近「上游自己的耗时」
@@ -1069,6 +1173,9 @@ class GatewayHttpServer(
             // 曾把同一事件的多行攒到 8KB 再 flush 以减少小包，但那会让不发空行分隔的上游
             // 迟迟不出首字（客户端要等积满 8KB）——首字延迟优先级高于节省小包。
             val batch = StringBuilder(1024)
+            // 隐私脱敏会话非空时才启用还原：正常路径零影响
+            val privacyRestorers: HashMap<String, dev.aigw.core.security.PrivacyRedactor.StreamingRestorer>? =
+                if (privacySession.active) HashMap() else null
             try {
                 stream.bufferedReader(Charsets.UTF_8).use { reader ->
                     while (true) {
@@ -1109,7 +1216,8 @@ class GatewayHttpServer(
                         }
                         rawLines.append(line)
                         rawLines.append("\n")
-                        batch.append(line).append("\n\n")
+                        val outgoing = privacyRestorers?.let { restoreStreamLine(line, privacySession, it) } ?: line
+                        batch.append(outgoing).append("\n\n")
                         flushBatch(batch, writer)
                         if (!firstChunkLogged && line.startsWith("data:")) {
                             firstChunkLogged = true
@@ -1143,6 +1251,16 @@ class GatewayHttpServer(
                 failure = "网关转发流出错：${e.message}"
                 engine.logError("转发 $providerId 的流失败：$e")
             } finally {
+                // 隐私还原的尾巴（可能含一个被切开的占位符）必须在这里交出，否则内容丢一截
+                if (privacyRestorers != null) {
+                    for ((key, restorer) in privacyRestorers) {
+                        val tail = restorer.flush()
+                        if (tail.isNotEmpty()) {
+                            val tailLine = "data: " + streamTailFrame(key, tail)
+                            runCatching { writer.write(tailLine + "\n\n") }
+                        }
+                    }
+                }
                 // 上游一条 data 都没给：不能静默结束，否则客户端只看到「输出完成却空」
                 if (status == CallStatus.SUCCESS && !sawData) {
                     status = CallStatus.FAILED
@@ -1218,13 +1336,16 @@ class GatewayHttpServer(
         startedAt: Long,
         requestBody: String,
         httpStatus: Int,
+        privacySession: dev.aigw.core.security.PrivacyRedactor.Session =
+            dev.aigw.core.security.PrivacyRedactor.Session.EMPTY,
     ): NanoHTTPD.Response {
         val payload = runCatching { JsonParser.parseString(aggregated).asJsonObject }.getOrNull()
         // 对调用方透明：将响应中的 model 归一化为客户端请求的逻辑模型
         if (payload != null && model.isNotEmpty()) {
             payload.addProperty("model", model)
         }
-        val normalized = payload?.toString() ?: aggregated
+        // 把上游看到的占位符换回原文（对客户端透明：它没脱敏，也不该看到占位符）
+        val normalized = privacySession.restore(payload?.toString() ?: aggregated)
         val usage = payload?.objOrNull("usage")
         val content = payload?.arrayOrNull("choices")?.firstOrNull()
             ?.takeIf { it.isJsonObject }?.asJsonObject
@@ -1235,6 +1356,195 @@ class GatewayHttpServer(
         )
         engine.refreshCreditsSoon(providerId, uid)
         return json(200, normalized)
+    }
+
+    /**
+     * `GET /v1/route?model=...`：查看某个模型会路由到哪、有哪些候选。
+     *
+     * 只给本机：候选里带供应商与 upstream_model，属于内部拓扑。
+     */
+    /**
+     * 可观测端点（/v1/usage、/metrics 等）的放行判定。
+     *
+     * - 本机回环且**没开内网穿透** → 免 Key（穿透会把公网请求经 127.0.0.1 转进来，那时不算本机）；
+     * - 其它情况（局域网 / 穿透）→ 必须带对 Key，与对话接口一致。
+     */
+    private fun observabilityAllowed(session: NanoHTTPD.IHTTPSession): Boolean {
+        val tunnelOn = engine.i996Status().active
+        if (isLocalhost(session) && !tunnelOn) return true
+        return authorized(session)
+    }
+
+    private fun routePreview(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!observabilityAllowed(session)) return unauthorized(session)
+        val model = session.parms["model"].orEmpty().trim()
+        if (model.isEmpty()) return errorResponse(400, "invalid_request", "缺少 model 参数")
+        val primary = engine.resolveRoute(model)
+            ?: return errorResponse(404, "model_not_found", "无法解析模型 $model")
+        val candidates = engine.resolveCandidateRoutes(model)
+        val data = JsonObject().apply {
+            addProperty("requested_model", model)
+            addProperty("provider", primary.providerId)
+            addProperty("upstream_model", primary.model)
+            primary.region?.let { addProperty("region", it) }
+            add("candidates", JsonArray().apply {
+                candidates.forEach { route ->
+                    add(JsonObject().apply {
+                        addProperty("provider", route.providerId)
+                        addProperty("upstream_model", route.model)
+                        route.region?.let { addProperty("region", it) }
+                        // 有可用账号才标 true：候选里含「当前无号可用」的供应商，不标出来会让人误以为马上能接
+                        addProperty("has_account", engine.pickAccount(route.providerId, region = route.region) != null)
+                    })
+                }
+            })
+        }
+        return json(200, data.toString())
+    }
+
+    /**
+     * `GET /v1/usage`：聚合统计（今日 / 累计 / 近 30 天），与 App 用量页同口径。
+     * 只给本机。
+     */
+    private fun usageSummary(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!observabilityAllowed(session)) return unauthorized(session)
+        val now = System.currentTimeMillis()
+        val today = engine.callLogStore.todayStats(now)
+        val total = engine.callLogStore.totalStats()
+        fun statsJson(stats: dev.aigw.core.usage.UsageStats): JsonObject = JsonObject().apply {
+            addProperty("requests", stats.requests)
+            addProperty("success", stats.success)
+            addProperty("failed", stats.failed)
+            addProperty("aborted", stats.aborted)
+            addProperty("prompt_tokens", stats.promptTokens)
+            addProperty("completion_tokens", stats.completionTokens)
+            addProperty("total_tokens", stats.totalTokens)
+            addProperty("cached_tokens", stats.cachedTokens)
+            stats.cacheHitPercent?.let { addProperty("cache_hit_percent", it) }
+        }
+        return json(200, JsonObject().apply {
+            addProperty("object", "usage")
+            add("today", statsJson(today))
+            add("total", statsJson(total))
+            add("daily", JsonArray().apply {
+                engine.callLogStore.dailyStats(now, 30).forEach { add(statsJson(it)) }
+            })
+        }.toString())
+    }
+
+    /**
+     * `GET /v1/usage/requests?limit=50`：逐条调用记录（新→旧），供外部面板脱离 App 展示。
+     * 只给本机：含账号昵称与请求摘要。
+     */
+    private fun usageRequests(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!observabilityAllowed(session)) return unauthorized(session)
+        val limit = (session.parms["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 500)
+        val records = engine.callLogStore.list().take(limit)
+        val data = JsonArray().apply {
+            records.forEach { record ->
+                add(JsonObject().apply {
+                    addProperty("id", record.id)
+                    addProperty("started_at", record.startedAtMillis)
+                    addProperty("provider", record.providerId)
+                    addProperty("model", record.model)
+                    addProperty("account", record.accountNickname.ifEmpty { record.accountUid })
+                    addProperty("status", record.status.name)
+                    addProperty("http_status", record.httpStatus)
+                    addProperty("prompt_tokens", record.promptTokens)
+                    addProperty("completion_tokens", record.completionTokens)
+                    addProperty("total_tokens", record.totalTokens)
+                    addProperty("cached_tokens", record.cachedTokens)
+                    addProperty("first_token_ms", record.firstTokenMillis)
+                    addProperty("duration_ms", record.durationMillis)
+                    if (record.error.isNotEmpty()) addProperty("error", record.error)
+                })
+            }
+        }
+        return json(200, JsonObject().apply {
+            addProperty("object", "list")
+            add("data", data)
+        }.toString())
+    }
+
+    /**
+     * `GET /metrics`：Prometheus 文本格式的运行时指标。
+     *
+     * 只暴露聚合数值（队列、请求量、token），不带账号昵称与凭证；只给本机（局域网暴露时不开放）。
+     */
+    private fun metrics(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!observabilityAllowed(session)) return unauthorized(session)
+        val now = System.currentTimeMillis()
+        val today = engine.callLogStore.todayStats(now)
+        val total = engine.callLogStore.totalStats()
+        val (executing, queued) = queueSnapshot()
+
+        val sb = StringBuilder(2048)
+        fun metric(name: String, type: String, help: String, value: Number) {
+            sb.append("# HELP ").append(name).append(' ').append(help).append('\n')
+            sb.append("# TYPE ").append(name).append(' ').append(type).append('\n')
+            sb.append(name).append(' ').append(value).append('\n')
+        }
+
+        metric("aigw_http_requests_in_flight", "gauge", "正在处理的 HTTP 请求数", executing)
+        metric("aigw_http_requests_queued", "gauge", "已排队等待的 HTTP 请求数", queued)
+        metric("aigw_requests_today", "gauge", "今日调用次数", today.requests)
+        metric("aigw_requests_success_today", "gauge", "今日成功调用数", today.success)
+        metric("aigw_requests_failed_today", "gauge", "今日失败调用数", today.failed)
+        metric("aigw_requests_total", "gauge", "累计调用次数", total.requests)
+        metric("aigw_tokens_prompt_today", "gauge", "今日输入 token", today.promptTokens)
+        metric("aigw_tokens_completion_today", "gauge", "今日输出 token", today.completionTokens)
+        metric("aigw_tokens_cached_today", "gauge", "今日命中前缀缓存的 token", today.cachedTokens)
+
+        // 供应商级指标：账号数与熔断状态，排障最常看的两个维度
+        sb.append("# HELP aigw_provider_accounts 各供应商的账号总数\n")
+        sb.append("# TYPE aigw_provider_accounts gauge\n")
+        sb.append("# HELP aigw_provider_usable_accounts 各供应商可用账号数\n")
+        sb.append("# TYPE aigw_provider_usable_accounts gauge\n")
+        for (provider in engine.registry.all()) {
+            val summary = engine.pool.summary(provider.id)
+            sb.append("aigw_provider_accounts{provider=\"").append(provider.id).append("\"} ")
+                .append(summary.total).append('\n')
+            sb.append("aigw_provider_usable_accounts{provider=\"").append(provider.id).append("\"} ")
+                .append(summary.usable).append('\n')
+        }
+
+        return NanoHTTPD.newFixedLengthResponse(
+            SimpleStatus(200, "OK"),
+            "text/plain; version=0.0.4; charset=utf-8",
+            sb.toString(),
+        )
+    }
+
+    /**
+     * `GET /v1/health`：网关健康快照（并发队列 + 各供应商累计指标）。
+     * 与 /v1/credits 同权限：只给未暴露时的本机。
+     */
+    private fun health(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (!observabilityAllowed(session)) return unauthorized(session)
+        val (executing, queued) = queueSnapshot()
+        val root = JsonObject().apply {
+            addProperty("running", engine.isRunning())
+            addProperty("port", engine.settings().port)
+            addProperty("queue_in_flight", executing)
+            addProperty("queue_queued", queued)
+            add("providers", JsonObject().apply {
+                for (provider in engine.registry.all()) {
+                    add(provider.id, JsonObject().apply {
+                        engine.metricsOf(provider.id).snapshot().forEach { (k, v) ->
+                            when (v) {
+                                is Number -> addProperty(k, v)
+                                is String -> addProperty(k, v)
+                                is Map<*, *> -> add(k, JsonObject().apply {
+                                    v.forEach { (ek, ev) -> if (ev is Number) addProperty(ek.toString(), ev) }
+                                })
+                                else -> addProperty(k, v.toString())
+                            }
+                        }
+                    })
+                }
+            })
+        }
+        return json(200, root.toString())
     }
 
     private fun authorize(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
@@ -1406,8 +1716,12 @@ class GatewayHttpServer(
             .mapNotNull { key -> session.headers[key]?.let { "$key=$it" } }
             .joinToString(" ")
         log("请求体异常（$reason）：$headers 已收 ${body.length} 字符，前 256 字节=${body.take(256).escapeControl()}")
-        engine.logVerbose("请求原文（$reason）", body)
+        engine.logVerbose("请求原文（$reason）", redactForLog(body))
     }
+
+    /** 落盘前脱敏：详细日志里的请求原文同样不能留下明文密钥。 */
+    private fun redactForLog(text: String): String =
+        if (engine.securitySettings().privacyRedactionEnabled) engine.privacyRedactor.redactPlainText(text) else text
 
     private fun String.escapeControl(): String = buildString {
         for (ch in this@escapeControl) {
@@ -1530,6 +1844,14 @@ class GatewayHttpServer(
      * - 对普通上游，中文被转义后个别实现也会出问题。
      * 所以这里用字符串级替换，只动 model 这一个值，其余字节原样保留。
      */
+    /** `auto` 的几种写法（`models/auto` 前缀已被 resolveRoute 剥掉，这里统一判）。 */
+    private fun isAutoModel(model: String): Boolean {
+        val m = model.trim().removePrefix("models/").trim().lowercase()
+        return m == dev.aigw.core.gateway.IntentRouterSettings.AUTO_MODEL_ID
+    }
+
+    private fun intentModelLabel(intent: String?): String = intent ?: "兜底"
+
     private fun withModel(body: String, model: String): String {
         if (model.isEmpty()) return body
         // 只匹配顶层 "model": "..." 形式；messages 里不会出现这个键

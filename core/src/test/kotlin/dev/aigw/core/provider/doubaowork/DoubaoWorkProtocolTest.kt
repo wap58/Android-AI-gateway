@@ -79,16 +79,22 @@ class DoubaoWorkProtocolTest {
     }
 
     @Test
-    fun `renderPrompt 包含 system 与角色行，工具协议在前`() {
+    fun `renderPrompt 有 system 时包成 JSON 载荷，带 instructions`() {
+        // ★ 2026-12-21 改照 All-in：单条纯聊天直接原文；有 system/developer 或 tools 时
+        //   统一包成「preamble + JSON（messages/instructions/tools）」。
         val msgs = JsonParser.parseString(
             """[{"role":"system","content":"你是助手"},{"role":"user","content":"你好"},{"role":"assistant","content":"你好呀"},{"role":"tool","tool_call_id":"c1","name":"shell_execute","content":"ok"}]"""
         ).asJsonArray
-        val out = DoubaoWorkProtocol.renderPrompt(msgs, "TOOL CALLING PROTOCOL\n ...")
-        assertTrue(out.startsWith("System instructions:\nTOOL CALLING PROTOCOL"))
+        val out = DoubaoWorkProtocol.renderPrompt(msgs)
+        assertTrue(out.startsWith("你在一次 API 调用中扮演 assistant"), out.take(60))
         assertTrue(out.contains("你是助手"))
-        assertTrue(out.contains("User: 你好"))
-        assertTrue(out.contains("Assistant: 你好呀"))
-        assertTrue(out.contains("\"type\":\"tool_result\""))
+        assertTrue(out.contains("\"role\":\"user\""))
+        assertTrue(out.contains("你好呀"))
+        val json = out.substring(out.indexOf('{'), out.lastIndexOf('}') + 1)
+        val obj = JsonParser.parseString(json).asJsonObject
+        val ms = obj.getAsJsonArray("messages")
+        assertEquals(3, ms.size(), "非 system 消息 3 条")
+        assertEquals("system", obj.getAsJsonArray("instructions")[0].asJsonObject.get("role").asString)
     }
 
     @Test
@@ -163,17 +169,27 @@ class DoubaoWorkProtocolTest {
         assertTrue(info.detail.contains("赠送 剩 3227/7300"), info.detail)
     }
     @Test
-    fun `payload 复用会话字段`() {
+    fun `payload 复用会话字段（对照 All-in：last_message_index 传已有条数）`() {
         val p = DoubaoWorkProtocol.buildPayload(
             prompt = "hi", modelKey = "person-x", reasoningEffort = 4, botId = "b1",
             deviceId = "d1", deviceName = "DOUBAO-LINUX", appId = "a1", workspace = "/w",
-            conversationId = "conv-abc", sectionId = "sec-7",
+            conversationId = "conv-abc", sectionId = "sec-7", lastMessageIndex = 5,
         )
         val cm = p.getAsJsonObject("client_meta")
         assertEquals("conv-abc", cm.get("conversation_id").asString)
-        assertEquals("sec-7", cm.get("last_section_id").asString)
-        assertEquals("", cm.get("local_conversation_id").asString)
+        // All-in：last_section_id 固定 ""；local_conversation_id 每轮新生成；last_message_index 是数字
+        assertEquals("", cm.get("last_section_id").asString)
+        assertTrue(cm.get("local_conversation_id").asString.startsWith("local_"))
+        assertEquals(5, cm.get("last_message_index").asInt)
         assertEquals(false, p.getAsJsonObject("option").get("need_create_conversation").asBoolean)
+        // 新建会话：conversation_id 空、last_message_index=0
+        val fresh = DoubaoWorkProtocol.buildPayload(
+            prompt = "hi", modelKey = "m", reasoningEffort = 4, botId = "b",
+            deviceId = "d", deviceName = "DOUBAO-LINUX", appId = "a", workspace = "/w",
+        )
+        val fm = fresh.getAsJsonObject("client_meta")
+        assertEquals("", fm.get("conversation_id").asString)
+        assertEquals(0, fm.get("last_message_index").asInt)
     }
 
     @Test
@@ -194,5 +210,192 @@ class DoubaoWorkProtocolTest {
         val text = DoubaoWorkProtocol.toolInstructions(tools, "auto", marker)
         assertTrue(text.contains(marker), "指令里必须出现 marker：$text")
         assertTrue(!text.contains("\"type\":\"tool_calls\""), "不能再出现固定信封：$text")
+    }
+}
+
+/** 2026-12-21 对照 xunianooo/All-in：工具桥（JSON 载荷）、图片（attachment_block）、倍率。 */
+class DoubaoWorkAllInBridgeTest {
+
+    @Test
+    fun `纯文本单条直接原文，多条用中文角色标签`() {
+        val one = com.google.gson.JsonParser.parseString("""[{"role":"user","content":"你好"}]""").asJsonArray
+        assertEquals("你好", DoubaoWorkProtocol.renderPrompt(one))
+        val two = com.google.gson.JsonParser.parseString(
+            """[{"role":"user","content":"1+1"},{"role":"assistant","content":"2"},{"role":"user","content":"再加1"}]"""
+        ).asJsonArray
+        val out = DoubaoWorkProtocol.renderPrompt(two)
+        assertTrue(out.contains("用户：1+1") && out.contains("助手：2"), out)
+    }
+
+    @Test
+    fun `有 tools 时 prompt 是 JSON 载荷且声明工具由调用方执行`() {
+        val msgs = com.google.gson.JsonParser.parseString("""[{"role":"user","content":"北京天气"}]""").asJsonArray
+        val tools = com.google.gson.JsonParser.parseString(
+            """[{"type":"function","function":{"name":"get_weather","description":"天气","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]"""
+        ).asJsonArray
+        val p = DoubaoWorkProtocol.renderPrompt(msgs, "", tools, "auto", true)
+        assertTrue(p.contains("你在一次 API 调用中扮演 assistant"), p.take(80))
+        assertTrue(p.contains("\"tools\""))
+        assertTrue(p.contains("get_weather"))
+        assertTrue(p.contains("所有工具都由调用方执行"))
+        assertTrue(p.contains("tool_choice=\"auto\""))
+    }
+
+    @Test
+    fun `decodeToolReply 解析 content 与 tool_calls，并丢弃未声明工具`() {
+        val raw = """{"content":"查一下","tool_calls":[{"name":"get_weather","arguments":{"city":"北京"}},{"name":"evil","arguments":{}}]}"""
+        val out = DoubaoWorkProtocol.decodeToolReply(raw, setOf("get_weather"), "auto", true)
+        assertEquals("查一下", out.text)
+        assertEquals(1, out.calls.size())
+        val fn = out.calls[0].asJsonObject.getAsJsonObject("function")
+        assertEquals("get_weather", fn.get("name").asString)
+        assertEquals("北京", com.google.gson.JsonParser.parseString(fn.get("arguments").asString).asJsonObject.get("city").asString)
+    }
+
+    @Test
+    fun `decodeToolReply 非 JSON 正文当普通文字`() {
+        val out = DoubaoWorkProtocol.decodeToolReply("这是普通回答，没有工具", setOf("get_weather"), "auto", true)
+        assertEquals(0, out.calls.size())
+        assertEquals("这是普通回答，没有工具", out.text)
+    }
+
+    @Test
+    fun `decodeToolReply 截断 JSON 也能挽救完整调用`() {
+        val raw = """{"content":"正在查","tool_calls":[{"name":"get_weather","arguments":{"city":"上海"}},{"name":"get_weather","arguments":{"city":"半截"""
+        val out = DoubaoWorkProtocol.decodeToolReply(raw, setOf("get_weather"), "auto", true)
+        assertEquals(1, out.calls.size())
+        assertEquals("正在查", out.text)
+    }
+
+    @Test
+    fun `lastUserImages 只取最后一条 user 的图片`() {
+        val msgs = com.google.gson.JsonParser.parseString(
+            """[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]},
+                {"role":"assistant","content":"好"},
+                {"role":"user","content":[{"type":"text","text":"这张呢"},{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]"""
+        ).asJsonArray
+        val imgs = DoubaoWorkProtocol.lastUserImages(msgs)
+        assertEquals(listOf("https://example.com/a.png"), imgs)
+    }
+
+    @Test
+    fun `buildPayload 带 attachments 时生成 block_type 10052`() {
+        val att = com.google.gson.JsonParser.parseString("""[{"type":1,"identifier":"x","image":{"uri":"tos://a","name":"image.png"}}]""").asJsonArray
+        val p = DoubaoWorkProtocol.buildPayload(
+            prompt = "看这张图", modelKey = "m", reasoningEffort = 4, botId = "b",
+            deviceId = "d", deviceName = "DOUBAO-LINUX", appId = "a", workspace = "/w",
+            attachments = att,
+        )
+        val blocks = p.getAsJsonArray("messages")[0].asJsonObject.getAsJsonArray("content_block")
+        val attBlock = blocks.map { it.asJsonObject }.firstOrNull { it.get("block_type").asInt == 10052 }
+        assertTrue(attBlock != null, "应有 block_type 10052 附件块")
+        val list = attBlock!!.getAsJsonObject("content").getAsJsonObject("attachment_block").getAsJsonArray("attachments")
+        assertEquals(1, list.size())
+    }
+
+    @Test
+    fun `倍率从 tag 文本解析（含全角与 0 倍）`() {
+        assertEquals(0.01, DoubaoWorkProvider.rateFromText("限时优惠 0.01x"))
+        assertEquals(0.8, DoubaoWorkProvider.rateFromText("０．８０倍"))
+        assertEquals(1.44, DoubaoWorkProvider.rateFromText("1.44x"))
+        assertEquals(null, DoubaoWorkProvider.rateFromText("小额免费"))
+    }
+}
+
+/** 「自动」是场景/情景占位模型，不是可调用的真模型（2026-12-21 用户指出）。 */
+class DoubaoWorkSceneModelFilterTest {
+
+    @Test
+    fun `自动与场景情景占位被识别`() {
+        val p = DoubaoWorkProvider()
+        assertTrue(p.isSceneOrAutoModel("9", "自动", "9"))
+        assertTrue(p.isSceneOrAutoModel("auto", "自动", "auto"))
+        assertTrue(p.isSceneOrAutoModel("fast", "快速", "0"))
+        assertTrue(p.isSceneOrAutoModel("scene-pick", "场景推荐", "scene-pick"))
+        assertTrue(p.isSceneOrAutoModel("x", "情景模式", "x"))
+    }
+
+    @Test
+    fun `真模型不被误杀`() {
+        val p = DoubaoWorkProvider()
+        assertTrue(!p.isSceneOrAutoModel("person-deepseek-v4-1-flash-261017", "DeepSeek V4.1 Flash", "person-deepseek-v4-1-flash-261017"))
+        assertTrue(!p.isSceneOrAutoModel("seed-lite-7b", "豆包 2.1 Lite", "seed-lite-7b"))
+        assertTrue(!p.isSceneOrAutoModel("person-kimi-k3-1-pro-261111", "Kimi K3.1 Pro", "person-kimi-k3-1-pro-261111"))
+    }
+
+    @Test
+    fun `resolveModel 把 auto 落到默认真模型`() {
+        val p = DoubaoWorkProvider()
+        assertEquals(DoubaoWorkConstants.DEFAULT_MODEL, p.resolveModel("auto"))
+        assertEquals(DoubaoWorkConstants.DEFAULT_MODEL, p.resolveModel("doubaowork/自动"))
+        assertEquals("person-glm-5-3-261111", p.resolveModel("glm-5.3"))
+    }
+}
+
+
+/** 2026-12-21 实战修复：模型吐 toolcalls/browseruse（吃下划线）+ 重复信封/截断 JSON。 */
+class DoubaoWorkDirtyToolReplyTest {
+
+    private val allowed = setOf("browser_use", "shell_execute")
+    private val params = mapOf(
+        "browser_use" to setOf("tool_title", "action", "url", "selector", "text"),
+        "shell_execute" to setOf("command", "tool_title"),
+    )
+
+    @Test
+    fun `下划线被吃的 toolcalls 与 browseruse 也能解析并改回原名`() {
+        val raw = """{"content":"好的，我用浏览器打开。","tool_calls":[{"name":"browseruse","arguments":{"tool_title":"搜索官网","action":"navigate","url":"https://www.bing.com/search?q=x"}}]}"""
+        val out = DoubaoWorkProtocol.decodeToolReply(raw, allowed, "auto", true, params)
+        assertEquals("好的，我用浏览器打开。", out.text)
+        assertEquals(1, out.calls.size())
+        val fn = out.calls[0].asJsonObject.getAsJsonObject("function")
+        assertEquals("browser_use", fn.get("name").asString)
+        val args = com.google.gson.JsonParser.parseString(fn.get("arguments").asString).asJsonObject
+        // 模型吃的下划线被改回 schema 原名
+        assertEquals("搜索官网", args.get("tool_title").asString)
+        assertEquals("navigate", args.get("action").asString)
+    }
+
+    @Test
+    fun `模型把信封重吐两遍且中间字符串被截断，仍能救出第一个完整调用`() {
+        val raw = """{"content":"好的，我用浏览器打开中国电信官网，先搜索确认入口。","toolcalls":[{"name":"browseruse","arguments":{"tooltitle":"搜索电信星辰官网入口","action":"navigate","url":"https://www.bing.com/search?q=abc{\"content\":\"好的，我用浏览器打开。","toolcalls":[{"name":"browser_use","arguments":{"tool_title":"搜索"}}"""
+        val out = DoubaoWorkProtocol.decodeToolReply(raw, allowed, "auto", true, params)
+        assertTrue(out.calls.size() >= 1, "应救出至少一个合法调用")
+        val fn = out.calls[0].asJsonObject.getAsJsonObject("function")
+        assertEquals("browser_use", fn.get("name").asString)
+        val args = com.google.gson.JsonParser.parseString(fn.get("arguments").asString).asJsonObject
+        assertEquals("搜索电信星辰官网入口", args.get("tool_title").asString)
+        assertEquals("", out.text.substringBefore("。").let { "" }, "内容不包含工具 JSON")
+        assertTrue(!out.text.contains("toolcalls"), "可见正文不应残留工具信封：${out.text}")
+    }
+
+    @Test
+    fun `完全解不开的信封不把 JSON 当正文回给客户端`() {
+        val raw = """{"toolcalls":[{"name":"unknown_tool","arguments":{}}]}"""
+        val out = DoubaoWorkProtocol.decodeToolReply(raw, allowed, "auto", true, params)
+        assertEquals(0, out.calls.size())
+        assertEquals("", out.text, "残破信封不能当正文（屏幕上那串乱码）")
+    }
+
+    @Test
+    fun `纯正文照常返回`() {
+        val out = DoubaoWorkProtocol.decodeToolReply("这是一段普通回答。", allowed, "auto", true, params)
+        assertEquals(0, out.calls.size())
+        assertEquals("这是一段普通回答。", out.text)
+    }
+
+    @Test
+    fun `compactPrompt 压缩超长历史仍保留最近消息与工具`() {
+        val msgs = com.google.gson.JsonParser.parseString(
+            """[{"role":"user","content":"${"甲".repeat(9000)}"},{"role":"assistant","content":"ok"},{"role":"user","content":"最后一句"}]"""
+        ).asJsonArray
+        val tools = com.google.gson.JsonParser.parseString(
+            """[{"type":"function","function":{"name":"browser_use","description":"${"d".repeat(500)}","parameters":{"type":"object","properties":{"tool_title":{"type":"string"},"action":{"type":"string"}}}}}]"""
+        ).asJsonArray
+        val out = DoubaoWorkProtocol.compactPrompt(msgs, "", tools, "auto", true, keep = 2, msgLimit = 100)
+        assertTrue(out.length < 3000, "压缩后应远小于原长度：${out.length}")
+        assertTrue(out.contains("最后一句"), "最近消息要保留")
+        assertTrue(out.contains("browser_use"), "工具定义要保留")
+        assertTrue(!out.contains("甲".repeat(200)), "超长旧消息应被截断")
     }
 }

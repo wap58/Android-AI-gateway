@@ -58,7 +58,7 @@ android {
         // 1.1.6：豆包并入每日自动签到（含「今天签完了吗」的判定）
         // 1.2.0：小浣熊验证码稳定性（保留设备 Cookie + 三轮点击重试）；
         //        小浣熊移动端首登 3000；Qoder 免费版标为不适用
-        versionCode = 297
+        versionCode = 302
         versionName = "1.2.6"
 
         // ★ 构建通道标记（2026-12-18 用户要求）：不改版本号命名规则，
@@ -168,4 +168,7 @@ dependencies {
     // Shizuku：无 Root 也能以 adb shell 身份调系统服务（改 Doze 白名单、standby bucket 等）
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // app 单测（崩溃日志导出文本是纯 JVM 测试；CrashReporter 走 Robolectric）
+    testImplementation("junit:junit:4.13.2")
 }

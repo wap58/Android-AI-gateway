@@ -9,4 +9,6 @@ data class LoomyModel(
     val reasoning: Boolean = false,
     val toolCall: Boolean = false,
     val attachment: Boolean = false,
+    /** 支持音频输入（Loomy 2.0 目录的 input_modalities 含 audio）。 */
+    val audio: Boolean = false,
 )

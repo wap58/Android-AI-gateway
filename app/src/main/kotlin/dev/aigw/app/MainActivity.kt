@@ -57,6 +57,7 @@ import dev.aigw.app.ui.tabContentSpec
 import dev.aigw.app.ui.AppUiState
 import dev.aigw.app.ui.ApiSettingsScreen
 import dev.aigw.app.ui.AppViewModel
+import dev.aigw.app.ui.CrashLogScreen
 import dev.aigw.app.ui.AppearanceThemeScreen
 import dev.aigw.app.ui.CustomProviderScreen
 import dev.aigw.app.ui.CreditCenterScreen
@@ -187,8 +188,21 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
     var tab by remember { mutableStateOf(Tab.Home) }
     var subPage by remember { mutableStateOf<SubPage?>(null) }
+    // 上次崩溃过就直接打开崩溃页：用户重进时最想看的就是「为什么崩了」
+    var crashChecked by remember { mutableStateOf(false) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current
 
     val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(Unit) {
+        if (!crashChecked) {
+            crashChecked = true
+            // 只看「本次启动之前」写过的那一份；消费一次后不再自动跳，避免每次启动都堵在崩溃页
+            val latest = dev.aigw.app.data.CrashReporter.list(appContext).firstOrNull()
+            if (latest != null && dev.aigw.app.data.CrashReporter.consumeAutoOpen(appContext, latest)) {
+                subPage = SubPage.CrashLog
+            }
+        }
+    }
     LaunchedEffect(state.notice) {
         if (state.notice.isNotEmpty()) {
             snackbarHostState.showSnackbar(state.notice)
@@ -328,6 +342,7 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
                 SubPage.Resilience -> ResilienceScreen(state, viewModel) { subPage = null }
                 SubPage.RequestRewrite -> RequestRewriteScreen(state, viewModel) { subPage = null }
                 SubPage.AppearanceTheme -> AppearanceThemeScreen(state, viewModel) { subPage = null }
+                SubPage.CrashLog -> CrashLogScreen { subPage = null }
                 is SubPage.Models -> ModelsScreen(
                     state = state,
                     viewModel = viewModel,

@@ -40,6 +40,15 @@ fun RequestRewriteScreen(state: AppUiState, viewModel: AppViewModel, onBack: () 
     }
     val stripThinkTags = state.middleware.stripThinkTags
 
+    // 意图路由（按意图自动选模型）
+    val intentCfg = state.intentRouter
+    var intentEnabled by remember(intentCfg.enabled) { mutableStateOf(intentCfg.enabled) }
+    var classifierModel by remember(intentCfg.classifierModel) { mutableStateOf(intentCfg.classifierModel) }
+    var fallbackModel by remember(intentCfg.fallbackModel) { mutableStateOf(intentCfg.fallbackModel) }
+    var intentsText by remember(intentCfg.intents) {
+        mutableStateOf(intentCfg.intents.entries.joinToString("\n") { "${it.key} ${it.value}" })
+    }
+
     PageScaffold(
         title = "请求改写",
         subtitle = "别名、system 提示词与思考标签",
@@ -122,11 +131,86 @@ fun RequestRewriteScreen(state: AppUiState, viewModel: AppViewModel, onBack: () 
             }
         }
 
+        SectionLabel("意图路由（按意图自动选模型）")
+        SectionCard(enterIndex = 4) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "开启意图路由",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "客户端只选 auto 时，网关先用一个便宜的分类器判这轮意图，再把模型改名成对应目标。" +
+                            "分类失败/超时 3 秒一律走兜底模型，不会让请求失败。建议分类器挑不带提示词桥的供应商（Trae / Loomy 等）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = intentEnabled,
+                    onCheckedChange = { enabled ->
+                        intentEnabled = enabled
+                        viewModel.updateIntentRouter(intentCfg.copy(enabled = enabled))
+                    },
+                )
+            }
+            if (intentEnabled) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                OutlinedTextField(
+                    value = classifierModel,
+                    onValueChange = { classifierModel = it.trim() },
+                    label = { Text("分类器模型（provider/model）") },
+                    placeholder = { Text("trae/deepseek-v4.1-flash") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = fallbackModel,
+                    onValueChange = { fallbackModel = it.trim() },
+                    label = { Text("兜底模型（分类失败/未命中时用，可留空）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = intentsText,
+                    onValueChange = { intentsText = it },
+                    label = { Text("意图 → 目标模型（一行一条，空格分隔）") },
+                    placeholder = { Text("coding trae/deepseek-v4.1-flash\nwriting loomy/DeepSeek-V3") },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlineActionButton("保存意图路由") {
+                    val intents = parseIntents(intentsText)
+                    viewModel.updateIntentRouter(
+                        intentCfg.copy(
+                            enabled = intentEnabled,
+                            classifierModel = classifierModel.trim(),
+                            fallbackModel = fallbackModel.trim(),
+                            intents = intents,
+                        ),
+                    )
+                    intentsText = intents.entries.joinToString("\n") { "${it.key} ${it.value}" }
+                }
+                Text(
+                    text = "开启后 /v1/models 会多列一个 auto 模型；客户端选中它以后每次请求都会先分类再改派。" +
+                        "关闭状态下不会多列 auto、也不会有任何额外调用。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
         // 失败信息从引擎实时读（中间件出错只跳过、不影响请求成功，界面上报出来便于排查）
         val failures = viewModel.middlewareFailures()
         if (failures.isNotEmpty()) {
             SectionLabel("最近失败")
-            SectionCard(enterIndex = 4) {
+            SectionCard(enterIndex = 5) {
                 failures.entries.forEachIndexed { index, (id, reason) ->
                     if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Row(
@@ -160,6 +244,23 @@ private fun parseAliases(text: String): Map<String, String> {
         val to = parts[1].trim()
         if (from.isEmpty() || to.isEmpty()) continue
         result[from] = to
+    }
+    return result
+}
+
+/** 一行一条「意图 目标模型」，也接受等号/箭头分隔。 */
+private fun parseIntents(text: String): Map<String, String> {
+    val result = LinkedHashMap<String, String>()
+    for (line in text.lines()) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) continue
+        val parts = trimmed.replace("->", " ").replace("=>", " ").replace("=", " ")
+            .split(Regex("\\s+"), limit = 2)
+        if (parts.size != 2) continue
+        val key = parts[0].trim()
+        val value = parts[1].trim()
+        if (key.isEmpty() || value.isEmpty()) continue
+        result[key] = value
     }
     return result
 }

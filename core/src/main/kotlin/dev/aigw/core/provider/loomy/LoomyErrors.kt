@@ -39,7 +39,9 @@ class LoomyApiException(
     val kind: LoomyErrorKind,
     val body: String,
     val upstreamCode: String = "",
-) : Exception(userMessage(status, kind, body, upstreamCode)) {
+    /** 需要标准文案之外的具体说明时使用（如人机验证要求），缺省按分类生成。 */
+    overrideMessage: String = "",
+) : Exception(overrideMessage.ifEmpty { userMessage(status, kind, body, upstreamCode) }) {
 
     fun debugSummary(): String = "upstream http $status kind=$kind " +
         (if (upstreamCode.isNotEmpty()) "code=$upstreamCode " else "") +

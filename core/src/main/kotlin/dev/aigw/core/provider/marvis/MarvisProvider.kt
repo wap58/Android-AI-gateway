@@ -50,6 +50,27 @@ class MarvisProvider(
 
     private val auth = MarvisAuth(ticketMinter = ticketMinter, nowMillis = nowMillis)
 
+    /**
+     * 续期串行化：refresh_token 一次性轮换，并发刷新会让后到者拿旧 refresh 失败
+     * （账号直接变成「登录失效」）。所有刷新路径（请求前/401 重试/后台保鲜）共用这把锁。
+     */
+    private val refreshLock = Any()
+
+    /**
+     * 提前续期窗口：**微信登录的 access_token 只有约 2 小时**（上游 expires_in），
+     * 过期后 refresh 也救不回来（refresh 要带旧 accessToken 且上游要求它仍有效）。
+     * QQ 的 access_token 30 天，所以只有微信「一天一掉」。
+     *
+     * 后台保鲜每 60 分钟跑一次 keepAliveCredential：微信只要剩余 < 30 分钟就立刻续期，
+     * 保证永远不会踩到「过期后无法续期」的坑。
+     */
+    internal fun keepAliveWindowMs(type: MarvisConstants.LoginType): Long =
+        // ★ 必须大于引擎保鲜任务的间隔（TOKEN_MAINTENANCE_INTERVAL_MINUTES=60 分钟）+ 余量：
+        //   窗口若小于 tick，会出现「这次 tick 时还剩 35 分钟（> 30 不算临期）→ 下次 tick 已是 95 分钟，
+        //   途中过期」→ 过期后 refresh 也救不回来。90 分钟 = 60 分钟 tick + 30 分钟余量，
+        //   微信 token 2 小时有效，每轮 tick 都会续期，永远不会踩到过期。
+        if (type == MarvisConstants.LoginType.WECHAT) 90 * 60 * 1000L else 3 * 24 * 60 * 60 * 1000L
+
     override fun hosts(): List<String> = listOf("yybadaccess.3g.qq.com", "snowflake.qq.com")
 
     // ------------------------------------------------------------------ 登录
@@ -111,6 +132,26 @@ class MarvisProvider(
     }
 
     override fun refreshAccount(account: ProviderAccount, skewSeconds: Long): ProviderAccount? {
+        return synchronized(refreshLock) { refreshLocked(account, skewSeconds) }
+    }
+
+    /**
+     * 后台保鲜（每 60 分钟被引擎调一次）：按登录类型决定续期窗口。
+     *
+     * ★ 2026-12-21 用户反馈微信区「一天一掉」、QQ 区不掉：
+     *   QQ access_token 30 天，微信只有约 2 小时 → 只靠请求前 300s 窗口刷新的话，
+     *   两小时没人用就过期，过期后 refresh 也失败 → 只能重登。这里改成提前窗口续期。
+     */
+    override fun keepAliveCredential(account: ProviderAccount): ProviderAccount? {
+        val cred = accountOf(account) ?: return null
+        if (cred.refreshToken.isBlank()) return null
+        return synchronized(refreshLock) {
+            refreshLocked(account, keepAliveWindowMs(cred.loginType) / 1000L)
+        }
+    }
+
+    /** 调用方必须已持有 [refreshLock]。 */
+    private fun refreshLocked(account: ProviderAccount, skewSeconds: Long): ProviderAccount? {
         val cred = accountOf(account) ?: return null
         var changed = false
         var current = cred
@@ -125,6 +166,7 @@ class MarvisProvider(
             val r = auth.refresh(current)
             current = current.withTokens(r.accessToken, r.refreshToken, r.expiresAt)
             changed = true
+            hooks.onAccountUpdated(account.copy(secret = current.toJson()))
         }
         if (!changed) return null
         return account.copy(secret = current.toJson())
@@ -154,7 +196,7 @@ class MarvisProvider(
     // ------------------------------------------------------------------ 对话
 
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
-        val cred = accountOf(account) ?: return FailedChatCall(401, "Marvis 凭证无法解析")
+        var cred = accountOf(account) ?: return FailedChatCall(401, "Marvis 凭证无法解析")
         val root = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull()
             ?: return FailedChatCall(400, "请求体不是合法 JSON")
         val streaming = root.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
@@ -228,14 +270,15 @@ class MarvisProvider(
             val (errText, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
                 .getOrDefault("" to false)
             HttpSupport.release(conn, fullyRead)
-            // 401 / 登录态过期 → 续期后重试一次
+            // 401 / 登录态过期 → 串行续期后重试一次（不再递归 openChat，避免 401 死循环）
             if (!refreshed && (status == 401 || errText.contains("4100403") || errText.contains("登录态过期"))) {
                 refreshed = true
-                val r = runCatching { auth.refresh(cred) }.getOrNull()
+                val r = synchronized(refreshLock) { runCatching { auth.refresh(cred) }.getOrNull() }
                 if (r != null) {
                     val updated = cred.withTokens(r.accessToken, r.refreshToken, r.expiresAt)
                     hooks.onAccountUpdated(account.copy(secret = updated.toJson()))
-                    return openChat(account.copy(secret = updated.toJson()), openAiBody)
+                    cred = updated
+                    continue
                 }
             }
             return FailedChatCall(status, errText)

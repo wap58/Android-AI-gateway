@@ -52,6 +52,7 @@ fun SecurityProtectionScreen(
     onBack: () -> Unit,
 ) {
     var showEvidenceSheet by remember { mutableStateOf(false) }
+    var showPromptRewriteSheet by remember { mutableStateOf(false) }
     var showRateLimitDialog by remember { mutableStateOf(false) }
 
     PageScaffold(
@@ -59,7 +60,15 @@ fun SecurityProtectionScreen(
         subtitle = "反审核脱敏与账号限速",
         leading = { BackButton(onBack) },
     ) {
-        // 组件 1：反审核脱敏模块
+        // 组件 1：本地隐私脱敏
+        PrivacyRedactionComponent(
+            state = state,
+            onToggle = { enabled ->
+                viewModel.updateSecuritySettings(state.security.copy(privacyRedactionEnabled = enabled))
+            },
+        )
+
+        // 组件 2：反审核脱敏模块
         DesensitizationComponent(
             state = state,
             onToggle = { enabled ->
@@ -69,7 +78,21 @@ fun SecurityProtectionScreen(
             onViewEvidence = { showEvidenceSheet = true },
         )
 
-        // 组件 2：账号级限速模块
+        // 组件 3：风控提示词替换
+        PromptRewriteComponent(
+            state = state,
+            onToggle = { enabled ->
+                viewModel.updateSecuritySettings(state.security.copy(promptRewriteEnabled = enabled))
+            },
+            onTogglePreset = { setName -> viewModel.togglePromptRewritePreset(setName) },
+            onAddRule = { name, pattern, replacement ->
+                viewModel.addPromptRewriteRule(name, pattern, replacement)
+            },
+            onRemoveRule = { rule -> viewModel.removePromptRewriteRule(rule) },
+            onViewEvidence = { showPromptRewriteSheet = true },
+        )
+
+        // 组件 4：账号级限速模块
         RateLimitComponent(
             state = state,
             onOpenEdit = { showRateLimitDialog = true },
@@ -81,6 +104,14 @@ fun SecurityProtectionScreen(
             evidences = state.evidences,
             onDismiss = { showEvidenceSheet = false },
             onClear = { viewModel.clearEvidences() },
+        )
+    }
+
+    if (showPromptRewriteSheet) {
+        PromptRewriteEvidenceSheet(
+            evidences = state.promptRewriteEvidences,
+            onDismiss = { showPromptRewriteSheet = false },
+            onClear = { viewModel.clearPromptRewriteEvidences() },
         )
     }
 
@@ -114,7 +145,7 @@ fun DesensitizationComponent(
     onViewEvidence: () -> Unit,
 ) {
     SectionLabel("反审核脱敏")
-    SectionCard(enterIndex = 0) {
+    SectionCard(enterIndex = 2) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -156,7 +187,7 @@ fun RateLimitComponent(
     onOpenEdit: () -> Unit,
 ) {
     SectionLabel("账号级限速")
-    SectionCard(enterIndex = 1) {
+    SectionCard(enterIndex = 4) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("最小间隔", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Text(
@@ -311,6 +342,294 @@ private fun EvidenceSheet(
 // ==============================================================================
 // 限速参数修改弹窗
 // ==============================================================================
+
+// ==============================================================================
+// 独立防护组件 0：本地隐私脱敏
+// ==============================================================================
+
+@Composable
+fun PrivacyRedactionComponent(
+    state: AppUiState,
+    onToggle: (Boolean) -> Unit,
+) {
+    SectionLabel("本地隐私脱敏")
+    SectionCard(enterIndex = 0) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("开启脱敏", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "出网前把 API Key、邮箱、手机号、身份证、银行卡换成占位符，响应回来后自动还原。" +
+                        "模型和上游日志只看到占位符，你这边无感。只认高置信度模式，不会误伤普通正文",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = state.security.privacyRedactionEnabled,
+                onCheckedChange = onToggle,
+            )
+        }
+    }
+}
+
+// ==============================================================================
+// 独立防护组件：风控提示词替换
+// ==============================================================================
+
+@Composable
+fun PromptRewriteComponent(
+    state: AppUiState,
+    onToggle: (Boolean) -> Unit,
+    onTogglePreset: (String) -> Unit,
+    onAddRule: (String, String, String) -> Unit,
+    onRemoveRule: (dev.aigw.core.security.PromptRule) -> Unit,
+    onViewEvidence: () -> Unit,
+) {
+    var showAddDialog by remember { mutableStateOf(false) }
+    val activePresets = state.security.effectivePromptPresets()
+    val presetSets = remember { dev.aigw.core.security.PromptRiskRewriter.builtinRuleSets() }
+
+    SectionLabel("风控提示词替换")
+    SectionCard(enterIndex = 1) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("开启替换", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "上游（WorkBuddy / Antigravity 等）会检查系统提示词指纹来判定是不是反代，命中后可能伪装成 429 或降智。" +
+                        "开启后把那些固定句式改写成等义说法，语义不变；只改 system/developer，不动你的输入",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = state.security.promptRewriteEnabled,
+                onCheckedChange = onToggle,
+            )
+        }
+
+        if (state.security.promptRewriteEnabled) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Text("内置规则集", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            presetSets.forEach { (setName, rules) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(setName, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "${rules.size} 条规则",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = setName in activePresets,
+                        onCheckedChange = { onTogglePreset(setName) },
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Text(
+                text = "自定义规则（${state.security.promptRewriteRules.size} 条）",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (state.security.promptRewriteRules.isEmpty()) {
+                Text(
+                    text = "上游新增检测时，在这里录入命中的句子和替换文本",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                state.security.promptRewriteRules.forEach { rule ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(rule.name, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = rule.pattern,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { onRemoveRule(rule) }) { Text("删除") }
+                    }
+                }
+            }
+
+            OutlineActionButton("新增自定义规则") { showAddDialog = true }
+            OutlineActionButton("查看替换取证") { onViewEvidence() }
+        }
+    }
+
+    if (showAddDialog) {
+        PromptRewriteRuleDialog(
+            onDismiss = { showAddDialog = false },
+            onConfirm = { name, pattern, replacement ->
+                onAddRule(name, pattern, replacement)
+                showAddDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun PromptRewriteRuleDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, pattern: String, replacement: String) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var pattern by remember { mutableStateOf("") }
+    var replacement by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新增替换规则") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("名称（可留空）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = pattern,
+                    onValueChange = { pattern = it },
+                    label = { Text("要匹配的文本") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = replacement,
+                    onValueChange = { replacement = it },
+                    label = { Text("替换为") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "匹配不分大小写，按整句替换。只作用于 system / developer 消息，不影响你的输入。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name, pattern, replacement) }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PromptRewriteEvidenceSheet(
+    evidences: List<dev.aigw.core.security.PromptRewriteEvidence>,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 32.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column {
+                    Text("替换取证", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "共 ${evidences.size} 条命中记录（只展示 system 改写）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (evidences.isNotEmpty()) {
+                    TextButton(onClick = onClear) { Text("清空") }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            if (evidences.isEmpty()) {
+                EmptyHint("暂无替换记录", "当系统提示词命中替换规则时，改写前后的对照会记录在这里。")
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    itemsIndexed(evidences, key = { _, item -> item.seq }) { _, item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.medium)
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "${timeFormat.format(Date(item.atMillis))} · ${item.providerId} · ${item.model}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "命中规则：${item.matchedRules.joinToString(", ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "改写前：",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = item.originalSnippet,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                text = "改写后：",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = item.rewrittenSnippet,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun RateLimitEditDialog(

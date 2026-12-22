@@ -170,6 +170,12 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
                 "按供应商与账号备份、迁移凭证",
                 "${state.pool.total} 个账号",
             ) { open(SubPage.AccountTransfer) }
+            EditorialRow(
+                "",
+                "崩溃日志",
+                "异常退出时的堆栈记录",
+                crashSummary(),
+            ) { open(SubPage.CrashLog) }
         }
 
         EditorialGroupHeader("", "关于软件")
@@ -546,3 +552,11 @@ private fun concurrencySummary(failover: dev.aigw.core.failover.ModelFailoverSet
     }
 }
 
+
+/** 崩溃日志摘要：没记录时不提「0 份」，免得以为是功能坏了。 */
+@Composable
+private fun crashSummary(): String {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val count = remember { dev.aigw.app.data.CrashReporter.list(context).size }
+    return if (count == 0) "无记录" else "$count 份"
+}

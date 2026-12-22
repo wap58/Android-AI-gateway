@@ -33,6 +33,12 @@ internal class DoubaoWorkSseTransformer(
     /** 每轮随机的工具信封 key（见 DoubaoWorkProtocol.newToolMarker）。 */
     private val toolMarker: String = "",
     private val onClose: () -> Unit = {},
+    /** 工具桥：tool_choice（"auto"/"required"/工具名）；决定是否属「需要工具」 */
+    private val toolChoice: String = "auto",
+    /** parallel_tool_calls：false 时只允许一个工具调用 */
+    private val parallel: Boolean = true,
+    /** 各工具声明的参数名（用于把模型吃掉下划线的键名改回 schema 原名） */
+    private val toolParams: Map<String, Set<String>> = emptyMap(),
 ) {
 
     private val pipeOut = PipedOutputStream()
@@ -41,8 +47,12 @@ internal class DoubaoWorkSseTransformer(
     @Volatile
     private var closed = false
 
-    /** 工具桥：直接攒缓冲（不流式吐），结束时统一解析。 */
+    /** 工具桥：先缓冲，等首个可见字符判断是否为 JSON 工具信封（All-in 的 MODE_UNDECIDED）。 */
     private val buffered = StringBuilder()
+    /** 判定状态：0 未决定，1 普通正文（边收边吐），2 缓冲（JSON 工具信封） */
+    private var mode = 0
+    /** 是否已经决定为「JSON 工具信封」，结束时要解析 */
+    private var decidedJson = false
     /** 已发正文（非工具桥时的流式输出）。 */
     private val collected = StringBuilder()
     private val collectedReasoning = StringBuilder()
@@ -74,9 +84,14 @@ internal class DoubaoWorkSseTransformer(
             addProperty("role", "assistant")
             addProperty("content", content)
             if (collectedReasoning.isNotEmpty()) addProperty("reasoning_content", collectedReasoning.toString())
-            if (sawToolCall) {
-                val parsed = DoubaoWorkProtocol.parseToolEnvelope(buffered.toString(), allowedNames, toolMarker)
-                if (parsed.calls.size() > 0) add("tool_calls", parsed.calls)
+            if (toolBridge && mode != 1) {
+                val parsed = DoubaoWorkProtocol.decodeToolReply(
+                    buffered.toString(), allowedNames, toolChoice, parallel, toolParams,
+                )
+                if (parsed.calls.size() > 0) {
+                    addProperty("content", parsed.text)
+                    add("tool_calls", parsed.calls)
+                }
             }
         }
         return JsonObject().apply {
@@ -229,7 +244,7 @@ internal class DoubaoWorkSseTransformer(
                     if (kind == "reasoning") {
                         collectedReasoning.append(text)
                         emitDelta("reasoning_content", text, null)
-                    } else if (toolBridge) buffered.append(text) else {
+                    } else if (toolBridge) feedContent(text) else {
                         collected.append(text)
                         emitDelta("content", text, null)
                     }
@@ -246,12 +261,48 @@ internal class DoubaoWorkSseTransformer(
                 //   网关看到「有 data 无 payload」→ 报「流式响应零内容」（用户改一句就报错）。
                 emitDelta("reasoning_content", text, null)
             } else {
-                if (toolBridge) buffered.append(text)
+                if (toolBridge) feedContent(text)
                 else {
                     collected.append(text)
                     if (text.isNotEmpty()) emitDelta("content", text, null)
                 }
             }
+        }
+    }
+
+    /**
+     * 工具桥下的正文流：All-in 的思路——先攒到能判断（首个非空白字符是不是 `{` 或 ```），
+     * 是 JSON 工具信封就继续攒到结束解析；不是就立刻流式吐出去（用户不必等整段回复完才看到字）。
+     */
+    private fun feedContent(text: String) {
+        if (text.isEmpty()) return
+        if (mode == 0) {
+            buffered.append(text)
+            val head = buffered.toString().trimStart()
+            if (head.isEmpty()) return
+            if (head.startsWith("{")) {
+                mode = 2
+                decidedJson = true
+                return
+            }
+            if (head.startsWith("`")) {
+                // 可能是 ```json 围栏：攒到至少 3 个 ` 再决定
+                if (head.startsWith("```")) { mode = 2; decidedJson = true }
+                return
+            }
+            // 普通正文：吐出去并转入流式模式
+            val pending = buffered.toString()
+            buffered.setLength(0)
+            mode = 1
+            collected.append(pending)
+            emitDelta("content", pending, null)
+            return
+        }
+        if (mode == 1) {
+            collected.append(text)
+            emitDelta("content", text, null)
+        } else {
+            buffered.append(text)
         }
     }
 
@@ -261,9 +312,20 @@ internal class DoubaoWorkSseTransformer(
             write("data: [DONE]\n\n")
             return
         }
+        if (toolBridge && mode == 1) {
+            // 已经流式吐完的普通正文：直接收尾
+            emitDelta(null, "", "stop")
+            write("data: [DONE]\n\n")
+            return
+        }
         if (toolBridge) {
             val raw = buffered.toString()
-            val parsed = DoubaoWorkProtocol.parseToolEnvelope(raw, allowedNames, toolMarker)
+            if (raw.isBlank()) {
+                emitDelta(null, "", "stop")
+                write("data: [DONE]\n\n")
+                return
+            }
+            val parsed = DoubaoWorkProtocol.decodeToolReply(raw, allowedNames, toolChoice, parallel, toolParams)
             if (parsed.calls.size() > 0) {
                 sawToolCall = true
                 val arr = JsonArray()

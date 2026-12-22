@@ -61,4 +61,7 @@ sealed interface SubPage {
 
     /** 软件更新：版本、更新通道与下载（从「设置 → 关于软件」的版本号进入）。 */
     data object Update : SubPage
+
+    /** 崩溃日志：应用异常退出时的堆栈记录。 */
+    data object CrashLog : SubPage
 }

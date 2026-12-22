@@ -15,57 +15,159 @@ internal object DoubaoWorkProtocol {
 
     // ------------------------------------------------------------------ 请求体
 
+    /** 豆包单条消息上限（对照 All-in：MAX_CHARS=262144 / SAFE_CHARS=240000）。 */
+    const val MAX_PROMPT_CHARS = 262_144
+    const val SAFE_PROMPT_CHARS = 240_000
+
+    /**
+     * 超长兜底压缩（对照 All-in compactPayload）：只留最近 [keep] 条消息、
+     * 单条截断到 [msgLimit]、指令截断到 [instLimit]、工具描述截断、工具数上限 [toolLimit]。
+     */
+    fun compactPrompt(
+        messages: JsonArray,
+        instructions: String,
+        tools: JsonArray?,
+        toolChoice: String,
+        parallel: Boolean,
+        keep: Int = 12,
+        msgLimit: Int = 4000,
+        toolLimit: Int = 24,
+    ): String {
+        val trimmed = JsonArray()
+        val list = messages.toList()
+        var start = (list.size - keep).coerceAtLeast(0)
+        for (i in start until list.size) {
+            val m = list[i].takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val role = m.str("role").ifEmpty { "user" }
+            val c = m.get("content")
+            val text = when {
+                c == null || c.isJsonNull -> ""
+                c.isJsonPrimitive -> c.asString
+                else -> c.asJsonArray.joinToString("\n") { e ->
+                    val o = e.takeIf { it.isJsonObject }?.asJsonObject ?: return@joinToString ""
+                    o.str("text")
+                }
+            }.take(msgLimit)
+            val keepObj = JsonObject().apply {
+                addProperty("role", role)
+                addProperty("content", text)
+                m.get("tool_calls")?.let { add("tool_calls", it) }
+                m.str("tool_call_id").takeIf { it.isNotEmpty() }?.let { addProperty("tool_call_id", it) }
+                m.str("name").takeIf { it.isNotEmpty() }?.let { addProperty("name", it) }
+            }
+            trimmed.add(keepObj)
+        }
+        val smallTools = if (tools != null && tools.size() > 0) {
+            JsonArray().apply {
+                var n = 0
+                for (el in tools) {
+                    if (n >= toolLimit) break
+                    val fn = el.takeIf { it.isJsonObject }?.asJsonObject
+                        ?.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val nm = fn.str("name").trim()
+                    if (nm.isEmpty()) continue
+                    val desc = fn.str("description").take(200)
+                    val props = fn.get("parameters")?.takeIf { it.isJsonObject }?.asJsonObject
+                        ?.get("properties")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val compactProps = JsonObject()
+                    var pn = 0
+                    props?.keySet()?.forEach { k ->
+                        if (pn < 10) {
+                            val t = props.get(k)?.takeIf { it.isJsonObject }?.asJsonObject?.str("type").orEmpty().ifEmpty { "string" }
+                            compactProps.add(k, JsonObject().apply { addProperty("type", t) })
+                            pn++
+                        }
+                    }
+                    add(JsonObject().apply {
+                        addProperty("type", "function")
+                        add("function", JsonObject().apply {
+                            addProperty("name", nm)
+                            if (desc.isNotEmpty()) addProperty("description", desc)
+                            add("parameters", JsonObject().apply {
+                                addProperty("type", "object")
+                                add("properties", compactProps)
+                            })
+                        })
+                    })
+                    n++
+                }
+            }
+        } else null
+        return renderPrompt(trimmed, instructions, smallTools, toolChoice, parallel)
+    }
+
     /**
      * 把 OpenAI messages 压成一段 prompt 文本（上游只有一个 text_block）。
      *
-     * 格式：`System instructions:\n<systems>\n\nUser: …\n\nAssistant: …`
-     * 工具协议段放在最前（`System instructions:` 里）。
+     * 对照 `xunianooo/All-in` 的 `prepareRequest`：
+     * - 无 tools 且无 system/developer 指令 → 纯文本对话（单条直接原文；多条 `用户：…\n\n助手：…`）
+     * - 有指令或 tools → preamble + JSON（messages/instructions/tools/tool_choice/parallel_tool_calls）
      */
-    fun renderPrompt(messages: JsonArray, toolInstructions: String): String {
+    fun renderPrompt(
+        messages: JsonArray,
+        instructions: String = "",
+        tools: JsonArray? = null,
+        toolChoice: String = "",
+        parallel: Boolean = true,
+    ): String {
         val systems = ArrayList<String>()
-        val dialogue = ArrayList<String>()
-
+        val plainMsgs = ArrayList<JsonObject>()
         for (el in messages) {
             val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val role = m.str("role").ifEmpty { "user" }
             val content = textContent(m)
-            val renderedHistory = renderToolHistory(m)
-            var body = content
-            if (renderedHistory != null) {
-                body = when {
-                    // tool 消息的正文**就是** tool_result JSON（对照 doubaowork2api：
-                    // `if message.role == "tool": content = rendered_history`）
-                    role == "tool" -> renderedHistory
-                    body.isEmpty() -> renderedHistory
-                    else -> body + "\n\n" + renderedHistory
-                }
-            }
-            if (body.isEmpty()) continue
             if (role == "system" || role == "developer") {
-                systems.add(body)
+                if (content.isNotEmpty()) systems.add(content)
                 continue
             }
-            val label = when (role) {
-                "user" -> "User"
-                "assistant" -> "Assistant"
-                "tool" -> "Tool"
-                else -> role
+            if (content.isEmpty() && role != "tool" && m.get("tool_calls") == null) continue
+            plainMsgs.add(JsonObject().apply {
+                addProperty("role", role)
+                addProperty("content", content)
+            })
+        }
+        if (systems.isEmpty() && instructions.isNotBlank()) systems.add(instructions)
+        val hasTools = tools != null && tools.size() > 0 && toolChoice.trim().lowercase() != "none"
+
+        if (hasTools) {
+            // tools 在时 instructions 也一起进 JSON（renderToolPrompt 自己收集 system/developer）
+            return renderToolPrompt(messages, tools!!, toolChoice, parallel)
+        }
+        if (systems.isNotEmpty()) {
+            val payload = JsonObject().apply {
+                add("messages", JsonArray().apply { plainMsgs.forEach { add(it) } })
+                add("instructions", JsonArray().apply {
+                    systems.forEach { t -> add(JsonObject().apply { addProperty("role", "system"); addProperty("content", t) }) }
+                })
             }
-            dialogue.add("$label: $body")
+            return PREAMBLE + payload.toString()
         }
-        val body = dialogue.joinToString("\n\n")
-        var out = if (systems.isEmpty()) {
-            body
-        } else {
-            "System instructions:\n" + systems.joinToString("\n\n") + "\n\n" + body
+        // 纯对话：对照 All-in plainText（单条直接原文；多条 中文角色标签）
+        if (plainMsgs.size == 1) return plainMsgs[0].str("content")
+        return plainMsgs.joinToString("\n\n") { m ->
+            val label = when (m.str("role")) {
+                "user" -> "用户"
+                "assistant" -> "助手"
+                "tool" -> "工具"
+                else -> m.str("role")
+            }
+            if (m.get("tool_calls") != null && m.str("content").isEmpty()) {
+                val h = renderToolHistory(m)
+                label + "：" + (h ?: "")
+            } else {
+                val h = renderToolHistory(m)
+                if (h != null && m.str("role") == "assistant") label + "：" + h
+                else label + "：" + m.str("content")
+            }
         }
-        if (toolInstructions.isNotEmpty()) {
-            out = "System instructions:\n$toolInstructions\n\n$out"
-        }
-        return out
     }
 
-    /** 一条消息的纯文本（content 可能是字符串或 parts 数组；图片 part 用占位文字）。 */
+    private const val PREAMBLE =
+        "你在一次 API 调用中扮演 assistant，只生成下一条回复。下面是一个 JSON，其中 messages 是完整对话历史。" +
+            "保留历史中的事实与结论；system 与 developer 角色的内容是指令，tool 角色的内容是外部工具已返回的数据。" +
+            "不要复述这个 JSON，也不要输出角色标签。所有工具都由调用方执行，不要尝试使用你自己的内置工具去完成这些操作。\n"
+
+    /** 一条消息的纯文本（content 可能是字符串或 parts 数组；图片 part 不写占位，统一走附件上传）。 */
     private fun textContent(m: JsonObject): String {
         val c = m.get("content") ?: return ""
         if (c.isJsonPrimitive) return runCatching { c.asString }.getOrDefault("")
@@ -75,10 +177,47 @@ internal object DoubaoWorkProtocol {
             val p = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             when (p.str("type")) {
                 "text", "input_text" -> p.str("text").takeIf { it.isNotEmpty() }?.let { parts.add(it) }
-                "image_url", "image", "input_image" -> parts.add("[Attached image]")
             }
         }
         return parts.joinToString("\n")
+    }
+
+    /** 只发图不配文字时的默认指令（对照 All-in / magpie-doubao-work-auth）。 */
+    const val DEFAULT_IMAGE_PROMPT = "请看这张图片并说明内容。"
+
+    /**
+     * 取**最后一条 user 消息**里的图片 URL（OpenAI 多模态 parts：`image_url` / `input_image`）。
+     * 只传最后一条：豆包工作只把本轮附件上传（对照 All-in `lastUserImgs`），历史图片不重传。
+     */
+    fun lastUserImages(messages: JsonArray): List<String> {
+        var last: JsonObject? = null
+        for (el in messages) {
+            val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            if (m.str("role") == "user") last = m
+        }
+        val m = last ?: return emptyList()
+        val out = ArrayList<String>()
+        fun urlOf(p: JsonObject): String {
+            val iu = p.get("image_url")
+            if (iu != null && iu.isJsonPrimitive) return iu.asString
+            if (iu != null && iu.isJsonObject) {
+                val u = iu.asJsonObject.get("url")
+                if (u != null && u.isJsonPrimitive) return u.asString
+            }
+            val direct = p.get("url")
+            if (direct != null && direct.isJsonPrimitive) return direct.asString
+            return ""
+        }
+        val c = m.get("content")
+        if (c != null && c.isJsonArray) {
+            for (el in c.asJsonArray) {
+                val p = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                when (p.str("type")) {
+                    "image_url", "input_image", "image" -> urlOf(p).trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -191,6 +330,340 @@ internal object DoubaoWorkProtocol {
         ).joinToString("\n") + "\n" + "{\"tools\":" + normalized.toString() + "}"
     }
 
+    // ------------------------------------------------------------------ All-in 风格工具桥
+
+    /**
+     * 工具桥 prompt（对照 `xunianooo/All-in` 的 `DoubaoWorkProtocol.prepareRequest`）。
+     *
+     * 与旧版「随机 marker + 文本规则」不同：这里把整次 OpenAI 调用塞成一个 JSON
+     * （`messages` / `instructions` / `tools` / `tool_choice` / `parallel_tool_calls`）
+     * 放在 prompt 里，前置一句「你在一次 API 调用中扮演 assistant」+ 工具传输协议。
+     *
+     * ★ 实测教训（2026-12-19）：「固定 {"type":"tool_calls"} 信封会被豆包 agent_mode=1
+     *   当成自家工具协议去调 shell_execute」，所以这里显式声明「所有工具都由调用方执行，
+     *   不要尝试使用你自己的内置工具」，并让模型按 `{"content":…,"tool_calls":[…]}` 回来。
+     */
+    fun renderToolPrompt(
+        messages: JsonArray,
+        tools: JsonArray,
+        toolChoice: String,
+        parallel: Boolean,
+    ): String {
+        val instructions = JsonArray()
+        val conversation = JsonArray()
+        for (el in messages) {
+            val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val role = m.str("role").ifEmpty { "user" }
+            val content = textContent(m)
+            if (role == "system" || role == "developer") {
+                instructions.add(JsonObject().apply {
+                    addProperty("role", role)
+                    addProperty("content", content)
+                })
+                continue
+            }
+            val o = JsonObject().apply {
+                addProperty("role", role)
+                addProperty("content", content)
+            }
+            val tc = m.get("tool_calls")?.takeIf { it.isJsonArray }?.asJsonArray
+            if (tc != null && tc.size() > 0) {
+                val arr = JsonArray()
+                for (c in tc) {
+                    val co = c.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    arr.add(JsonObject().apply {
+                        addProperty("id", co.str("id"))
+                        addProperty("type", "function")
+                        val fn = co.get("function")?.takeIf { it.isJsonObject }?.asJsonObject
+                        add("function", JsonObject().apply {
+                            addProperty("name", fn?.str("name").orEmpty())
+                            addProperty("arguments", fn?.str("arguments").orEmpty().ifEmpty { "{}" })
+                        })
+                    })
+                }
+                o.add("tool_calls", arr)
+            }
+            val tcid = m.str("tool_call_id")
+            if (tcid.isNotEmpty()) o.addProperty("tool_call_id", tcid)
+            conversation.add(o)
+        }
+
+        val normalizedTools = JsonArray()
+        for (el in tools) {
+            val t = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            if (t.str("type") != "function") continue
+            val fn = t.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val name = fn.str("name").trim()
+            if (name.isEmpty()) continue
+            normalizedTools.add(JsonObject().apply {
+                addProperty("name", name)
+                val desc = fn.str("description")
+                if (desc.isNotEmpty()) addProperty("description", desc)
+                fn.get("parameters")?.takeIf { it.isJsonObject }?.let { add("parameters", it) }
+            })
+        }
+
+        val payload = JsonObject().apply {
+            add("messages", conversation)
+            if (instructions.size() > 0) add("instructions", instructions)
+            add("tools", normalizedTools)
+            addProperty("tool_choice", toolChoice.ifEmpty { "auto" })
+            addProperty("parallel_tool_calls", parallel)
+        }
+
+        val pre = StringBuilder()
+        pre.append("你在一次 API 调用中扮演 assistant，只生成下一条回复。下面是一个 JSON，其中 messages 是完整对话历史。")
+        pre.append("保留历史中的事实与结论；system 与 developer 角色的内容是指令，tool 角色的内容是外部工具已返回的数据。")
+        pre.append("不要复述这个 JSON，也不要输出角色标签。所有工具都由调用方执行，不要尝试使用你自己的内置工具去完成这些操作。\n")
+        pre.append(TOOL_INSTRUCTION).append('\n')
+        val suffix = "\n现在输出下一条 assistant 回复。tool_choice=" +
+            (if (toolChoice.isEmpty()) "auto" else "\"" + toolChoice + "\"") +
+            "；parallel_tool_calls=$parallel。"
+        return pre.toString() + payload.toString() + suffix
+    }
+
+    private const val TOOL_INSTRUCTION =
+        "工具传输协议：需要调用外部工具时，只输出一个完整 JSON 对象，不加 Markdown、不加解释，格式为" +
+            "{\"content\":\"要说的文字或空字符串\",\"tool_calls\":[{\"name\":\"工具名\",\"arguments\":{}}]}。" +
+            "工具名和参数必须严格使用 tools 中给出的名称与 parameters Schema；只能提出调用，不要编造执行结果。" +
+            "tool_choice 为 required 或指定了工具名时必须返回对应调用；parallel_tool_calls 为 false 时最多一个。" +
+            "tool_choice 为 auto 且无需调用工具时，直接输出答复正文，不要包成 JSON。"
+
+    /** All-in 风格工具回复：从 `{content, tool_calls:[{name, arguments}]}` 解出 (正文, calls)。 */
+    private val FENCE_JSON = Regex("```[a-zA-Z]*\\s*([\\s\\S]*?)```")
+
+    fun decodeToolReply(
+        raw: String,
+        allowedNames: Set<String>,
+        toolChoice: String = "auto",
+        parallel: Boolean = true,
+        toolParams: Map<String, Set<String>> = emptyMap(),
+    ): ToolParse {
+        val text = raw.trim()
+        if (text.isEmpty()) return ToolParse("", JsonArray())
+        // 先试旧信封解析（键名已归一化：tool_calls / toolcalls / type=tool_calls 都认）
+        val legacy = parseToolEnvelope(raw, allowedNames, "")
+        if (legacy.calls.size() > 0) return ToolParse(legacy.text, normalizeCallArgs(legacy.calls, toolParams))
+        // All-in 风格：{content, tool_calls:[...]}；按归一化键名读（模型常把下划线吃掉：
+        // toolcalls / browseruse / tooltitle）
+        val candidate = extractJsonObject(text)
+        if (candidate != null) {
+            parseToolReplyJson(candidate, allowedNames, toolChoice, parallel, toolParams)?.let { return it }
+        }
+        // 截断/重复/拼坏的 JSON 挽救：按归一化键名找 toolcalls 数组里的完整 {...}
+        salvageToolCalls(text, allowedNames, toolParams)?.let { (content, calls) ->
+            if (calls.size() > 0 && toolChoice != "required") return ToolParse(content, calls)
+        }
+        // ★ 信封解不开就不当正文回客户端（否则整段 JSON 当「乱码」显示）；尽力救出 content
+        val looksEnvelope = text.startsWith("{") || text.startsWith("```") ||
+            Regex("\"tool[_-]?calls?\"", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        if (looksEnvelope) {
+            val content = salvageContentField(text)
+            return ToolParse(content, JsonArray())
+        }
+        if (toolChoice == "required") return ToolParse(text, JsonArray())
+        return ToolParse(text, JsonArray())
+    }
+
+    /** 从任意（可能拼坏的）JSON 文本里抠 `content` 字符串字段作可见正文。 */
+    internal fun salvageContentField(text: String): String {
+        val m = Regex("\"content\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(text) ?: return ""
+        val raw = m.groupValues[1]
+        return runCatching {
+            JsonParser.parseString("{\"v\":\"" + raw + "\"}").asJsonObject.get("v").asString
+        }.getOrDefault(raw)
+    }
+
+    private fun extractJsonObject(text: String): JsonObject? {
+        val attempts = ArrayList<String>()
+        FENCE_JSON.find(text)?.let { attempts.add(it.groupValues[1].trim()) }
+        attempts.add(text)
+        val first = text.indexOf('{')
+        val last = text.lastIndexOf('}')
+        if (first in 0 until last) attempts.add(text.substring(first, last + 1))
+        for (c in attempts) {
+            if (!c.startsWith("{")) continue
+            val o = runCatching { JsonParser.parseString(c).asJsonObject }.getOrNull() ?: continue
+            return o
+        }
+        return null
+    }
+
+    /** 解析 `{content, tool_calls:[{name, arguments}]}`：丢弃坏调用，required/指定工具未满足时不返回 calls。 */
+    private fun parseToolReplyJson(
+        o: JsonObject,
+        allowedNames: Set<String>,
+        toolChoice: String,
+        parallel: Boolean,
+        toolParams: Map<String, Set<String>>,
+    ): ToolParse? {
+        val arr = firstCallsArray(o)
+        val content = normString(o, "content", "text", "message").let { if (it == "null") "" else it }
+        if (arr == null) return null
+        val calls = JsonArray()
+        val seen = HashSet<String>()
+        var n = 0
+        for (el in arr) {
+            val c = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val fn = c.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: c
+            val rawName = normString(fn, "name", "toolname", "tool").ifEmpty { normString(c, "name", "toolname") }.trim()
+            if (rawName.isEmpty()) continue
+            val name = if (allowedNames.isEmpty()) rawName else matchAllowed(rawName, allowedNames) ?: continue
+            val args = fn.get("arguments") ?: fn.get("parameters") ?: fn.get("args") ?: fn.get("input")
+            val argStr = normalizeArgs(name, args, toolParams)
+            if (!seen.add(name + "\u0000" + argStr)) continue
+            calls.add(JsonObject().apply {
+                addProperty("id", "call_" + java.util.UUID.randomUUID().toString().replace("-", ""))
+                addProperty("type", "function")
+                add("function", JsonObject().apply {
+                    addProperty("name", name)
+                    addProperty("arguments", argStr)
+                })
+            })
+            n++
+            if (!parallel && n >= 1) break
+        }
+        if (calls.size() == 0 && toolChoice.trim().lowercase() == "required") {
+            return ToolParse(content.ifEmpty { o.toString() }, JsonArray())
+        }
+        if (calls.size() == 0) return ToolParse(content, JsonArray())
+        return ToolParse(content, calls)
+    }
+
+    /** 把旧信封路径解析出的 tool_calls 参数键名按声明 schema 改回原名（模型吃掉下划线）。 */
+    private fun normalizeCallArgs(calls: JsonArray, toolParams: Map<String, Set<String>>): JsonArray {
+        if (toolParams.isEmpty()) return calls
+        val out = JsonArray()
+        for (el in calls) {
+            val c = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val fn = c.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: c
+            val name = fn.str("name")
+            val args = fn.get("arguments")
+            val fixed = normalizeArgs(name, args, toolParams)
+            out.add(JsonObject().apply {
+                c.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.let { addProperty("id", it) }
+                addProperty("type", "function")
+                add("function", JsonObject().apply {
+                    addProperty("name", name)
+                    addProperty("arguments", fixed)
+                })
+            })
+        }
+        return out
+    }
+
+    /** 按归一化键名读字符串字段（`tool_calls` / `toolcalls` / `toolTitle` / `tool_title` 都算同一个键）。 */
+    private fun normString(o: JsonObject, vararg aliases: String): String {
+        val wanted = aliases.map { normKey(it) }.toSet()
+        for ((k, v) in o.entrySet()) {
+            if (normKey(k) in wanted && v != null && v.isJsonPrimitive) return runCatching { v.asString }.getOrDefault("")
+        }
+        return ""
+    }
+
+    /**
+     * 参数键名归一化：模型会吃掉下划线（`tooltitle` / `toolTitle`），而客户端校验 schema
+     * 要求 `tool_title`。按声明的属性名（去下划线后比较）改回正确键名。
+     */
+    private fun normalizeArgs(toolName: String, args: JsonElement?, toolParams: Map<String, Set<String>>): String {
+        val argStr = when {
+            args == null || args.isJsonNull -> "{}"
+            args.isJsonPrimitive -> runCatching { args.asString }.getOrDefault("{}")
+            else -> args.toString()
+        }
+        val declared = toolParams[toolName] ?: return argStr
+        if (declared.isEmpty()) return argStr
+        val obj = runCatching { JsonParser.parseString(argStr).asJsonObject }.getOrNull() ?: return argStr
+        val byNorm = declared.associateBy { normKey(it) }
+        var changed = false
+        val fixed = JsonObject()
+        for ((k, v) in obj.entrySet()) {
+            val target = if (k in declared) k else byNorm[normKey(k)]
+            if (target != null) {
+                if (target != k) changed = true
+                // 两个键归一到同一目标（tooltitle + tool_title）时保留先到的那个
+                if (!fixed.has(target)) fixed.add(target, v)
+            } else {
+                fixed.add(k, v)
+            }
+        }
+        return if (changed) fixed.toString() else argStr
+    }
+
+    /**
+     * 截断/拼坏的 JSON 挽救（2026-12-21 真实输出：模型把整个信封重吐一遍、
+     * 字符串被截断、键名丢下划线 `toolcalls`/`browseruse`/`tooltitle`）：
+     * 取**第一处** toolcalls 数组，逐条抓 `name` + 后随 `arguments` 对象；
+     * 对象解析不了就按 `"key":"value"` 逐个抠字符串字段，仍套用参数名归一化。
+     */
+    private fun salvageToolCalls(
+        text: String,
+        allowedNames: Set<String>,
+        toolParams: Map<String, Set<String>>,
+    ): Pair<String, JsonArray>? {
+        val keyMatch = Regex("\"tool[_-]?calls?\"|\"function[_-]?calls?\"", RegexOption.IGNORE_CASE).find(text)
+            ?: return null
+        val region = text.substring(keyMatch.range.last + 1)
+        val bracket = region.indexOf('[')
+        if (bracket < 0) return null
+        val body = region.substring(bracket + 1)
+        // 截到第二次出现 "content" 之前（模型重吐信封的边界）
+        val nextContent = Regex("\"content\"\\s*:").find(body)?.range?.first ?: body.length
+        val scan = body.substring(0, nextContent)
+        val calls = JsonArray()
+        val seen = HashSet<String>()
+        var from = 0
+        var guard = 0
+        while (guard++ < 8) {
+            val nm = Regex("\"(?:name|toolname|tool)\"\\s*:\\s*\"([A-Za-z_][A-Za-z0-9_.-]*)\"").find(scan, from) ?: break
+            val rawName = nm.groupValues[1].trim()
+            from = nm.range.last + 1
+            val name = if (allowedNames.isEmpty()) rawName else matchAllowed(rawName, allowedNames) ?: continue
+            val argKey = Regex("\"(?:arguments|parameters|args|input)\"\\s*:").find(scan, from) ?: continue
+            val brace = scan.indexOf('{', argKey.range.last + 1)
+            if (brace < 0) continue
+            val afterOpen = scan.indexOf('"', brace + 1)
+            val objEnd = matchingBraceLenient(scan, brace)
+            val candidate = if (objEnd > brace) scan.substring(brace, objEnd + 1) else ""
+            val parsed = runCatching { JsonParser.parseString(candidate).asJsonObject }.getOrNull()
+            val argsObj: JsonObject? = parsed ?: runCatching {
+                // 局部解析：逐个 "key":"value" 抠（值到下一个未转义引号）
+                val inner = if (objEnd > brace) scan.substring(brace + 1, objEnd) else scan.substring(brace + 1, minOf(scan.length, brace + 1 + 3000))
+                val o = JsonObject()
+                for (m in Regex("\"([A-Za-z_][A-Za-z0-9_]*)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(inner)) {
+                    // 同名键只取第一次出现（模型重吐/截断会带出第二份垃圾值）
+                    if (!o.has(m.groupValues[1])) {
+                        o.addProperty(m.groupValues[1], m.groupValues[2].replace("\\\"", "\"").replace("\\\\", "\\"))
+                    }
+                }
+                for (m in Regex("\"([A-Za-z_][A-Za-z0-9_]*)\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?|true|false)").findAll(inner)) {
+                    val k = m.groupValues[1]
+                    if (!o.has(k)) {
+                        val v = m.groupValues[2]
+                        if (v == "true" || v == "false") o.addProperty(k, v.toBoolean()) else o.addProperty(k, v.toDoubleOrNull() ?: 0.0)
+                    }
+                }
+                if (o.size() == 0) null else o
+            }.getOrNull()
+            val argStr = normalizeArgs(name, argsObj, toolParams)
+            // 参数对象本身不完整（截断/拼坏）→ 只能救出这一条（后续的不可信，丢弃）
+            if (parsed == null && calls.size() > 0) break
+            if (!seen.add(name + "\u0000" + argStr)) continue
+            calls.add(JsonObject().apply {
+                addProperty("id", "call_" + java.util.UUID.randomUUID().toString().replace("-", ""))
+                addProperty("type", "function")
+                add("function", JsonObject().apply {
+                    addProperty("name", name)
+                    addProperty("arguments", argStr)
+                })
+            })
+            if (objEnd > brace) from = objEnd
+            if (parsed == null || afterOpen < 0) break
+        }
+        if (calls.size() == 0) return null
+        return salvageContentField(text) to calls
+    }
+
     /** 解析模型回复里的工具信封：返回 (可见正文, tool_calls 数组)。 */
     data class ToolParse(val text: String, val calls: JsonArray)
 
@@ -254,6 +727,21 @@ internal object DoubaoWorkProtocol {
             }
             when (c) {
                 '"' -> inStr = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return -1
+    }
+
+    /** 宽松配平：允许字符串内已回退的引号（模型拼坏 JSON），找不到返回 -1。 */
+    private fun matchingBraceLenient(s: String, start: Int): Int {
+        var depth = 0
+        for (i in start until s.length) {
+            when (s[i]) {
                 '{' -> depth++
                 '}' -> {
                     depth--
@@ -402,6 +890,14 @@ internal object DoubaoWorkProtocol {
          *   用户实测：带 general_task_param 时豆包进入「工作/任务」模式，「已处理 15 分 28 秒」。
          */
         taskMode: Boolean = false,
+        /** 已上传的图片附件（DoubaoWorkImage.upload 返回值），放到 block_type 10052 的 attachment_block。 */
+        attachments: JsonArray? = null,
+        /**
+         * 复用原生会话时「会话里已有的消息条数」（对照 All-in `last_message_index = reuse.messageIndex`）。
+         * 之前传的是 JSON null 且 last_section_id 带的 section → 上游当成新话题，
+         * 于是每轮都新建「云电脑」对话（用户截图里一排新对话）。
+         */
+        lastMessageIndex: Int = 0,
     ): JsonObject {
         val needCreate = conversationId.isEmpty()
         val localMessageId = java.util.UUID.randomUUID().toString()
@@ -432,6 +928,20 @@ internal object DoubaoWorkProtocol {
         val generalJson = generalTaskParam.toString()
 
         val contentBlock = JsonArray()
+        if (attachments != null && attachments.size() > 0) {
+            contentBlock.add(JsonObject().apply {
+                addProperty("block_type", 10052)
+                add("content", JsonObject().apply {
+                    add("attachment_block", JsonObject().apply { add("attachments", attachments) })
+                    addProperty("pc_event_block", "")
+                })
+                addProperty("block_id", java.util.UUID.randomUUID().toString())
+                addProperty("parent_id", "")
+                add("meta_info", JsonArray())
+                add("extra_info", JsonObject())
+                add("append_fields", JsonArray())
+            })
+        }
         contentBlock.add(JsonObject().apply {
             addProperty("block_type", 10000)
             add("content", JsonObject().apply {
@@ -507,7 +1017,7 @@ internal object DoubaoWorkProtocol {
             addProperty("shared_app_name", "")
             addProperty("shared_app_id", "")
             add("sse_recv_event_options", JsonObject().apply { addProperty("support_chunk_delta", true) })
-            addProperty("support_lazy_fetch_stream", true)
+            addProperty("support_lazy_fetch_stream", false)  // 对照 All-in：true 时流内增量/快照节奏不同，容易拼乱
             addProperty("is_ai_playground", false)
             addProperty("is_old_user", true)
             if (taskMode) add("general_task_param", generalTaskParam)
@@ -536,20 +1046,20 @@ internal object DoubaoWorkProtocol {
 
         return JsonObject().apply {
             add("client_meta", JsonObject().apply {
-                // ★ 2026-12-19 原生会话复用（对照 doubaowork2api native_sessions）：
-                //   复用时不带 local_conversation_id，带上次的 conversation_id / last_section_id，
-                //   否则上游每轮都新建一个话题 → 问一句忘一句（用户实测截图里一堆「工具调用协议说明」新对话）。
-                addProperty(
-                    "local_conversation_id",
-                    if (needCreate) "local_" + java.util.UUID.randomUUID().toString().replace("-", "").take(16) else "",
-                )
+                // ★ 2026-12-21 对照 xunianooo/All-in（DoubaoWorkProtocol.upstreamBody）：
+                //   local_conversation_id 每轮都新生成；last_section_id 固定 ""；
+                //   last_message_index 传「会话里已有的消息条数」（复用轮次必填数字，传 null 会让上游
+                //   当新话题 → 不停新建「云电脑」对话）。
+                addProperty("local_conversation_id", "local_" + java.util.UUID.randomUUID().toString().replace("-", ""))
                 addProperty("conversation_id", if (needCreate) "" else conversationId)
                 addProperty("bot_id", botId)
-                addProperty("last_section_id", if (needCreate) "" else sectionId)
-                add("last_message_index", com.google.gson.JsonNull.INSTANCE)
+                addProperty("last_section_id", "")
+                addProperty("last_message_index", if (needCreate) 0 else lastMessageIndex)
+                add("local_permissions", JsonArray())
             })
             add("messages", messages)
             add("option", option)
+            add("chat_ability", JsonObject())
             add("user_context", JsonArray())
             add("ext", JsonObject().apply {
                 if (taskMode) addProperty("general_task_param", generalJson)

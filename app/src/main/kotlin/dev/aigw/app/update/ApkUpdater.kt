@@ -33,17 +33,32 @@ object ApkUpdater {
     private const val SUBDIR = "TYD"
 
     /**
-     * GitHub 加速镜像（按优先级）。
+     * GitHub 加速镜像（按优先级；运行时会并发测速后重排，这里只是兜底顺序）。
      *
-     * 实测（2026-10-20，从移动网络）三个都能完整下载 1.8MB 的 APK：
-     * gh-proxy.com 1.9s / ghfast.top 2.3s / ghproxy.net 3.4s。
+     * 2026-12-21 实测（沙箱网络，512KB Range）：
+     * ghproxy.kilvn.com 1.0s / gh.dpik.top 6.6s / gh-proxy.com 10.7s；
+     * 旧的 ghfast.top 与 ghproxy.net 已不可用（连接失败/超时）→ 换掉。
      * 留多个是因为这类公益镜像随时可能下线，单点不可靠。
      */
     private val MIRRORS = listOf(
+        "https://ghproxy.kilvn.com/",
+        "https://gh.dpik.top/",
         "https://gh-proxy.com/",
-        "https://ghfast.top/",
-        "https://ghproxy.net/",
     )
+
+    /**
+     * 生效的镜像列表：用户自定义（更新页填写）非空时完全替换默认表；否则用内置。
+     *
+     * 每次调用现读：用户在更新页改完立刻生效，不用重启。返回值都补上结尾 `/`。
+     */
+    fun mirrors(custom: List<String>): List<String> {
+        val cleaned = custom.map { it.trim() }.filter { it.isNotEmpty() }
+            .map { if (it.endsWith("/")) it else "$it/" }
+        return cleaned.ifEmpty { MIRRORS }
+    }
+
+    /** 内置默认镜像（给「恢复默认」按钮展示用）。 */
+    fun defaultMirrors(): List<String> = MIRRORS
 
     /** 下载任务 id → 已注册的完成监听（用 id 区分，避免多任务串扰）。 */
     private var activeDownloadId = -1L
@@ -92,9 +107,9 @@ object ApkUpdater {
      *
      * 之所以把直链放最后：国内网络下它最慢，但镜像全挂时它仍是唯一能用的。
      */
-    fun downloadCandidates(original: String): List<String> {
+    fun downloadCandidates(original: String, customMirrors: List<String> = emptyList()): List<String> {
         if (!original.startsWith("https://github.com/")) return listOf(original)
-        return MIRRORS.map { it + original } + original
+        return mirrors(customMirrors).map { it + original } + original
     }
 
     /**
@@ -108,11 +123,12 @@ object ApkUpdater {
      *
      * @return 排好序的候选列表；探测全部失败时回退到原来的固定顺序（不能因为测速失败就不给地址）
      */
-    fun rankedCandidates(original: String): List<String> {
-        val candidates = downloadCandidates(original)
+    fun rankedCandidates(original: String, customMirrors: List<String> = emptyList()): List<String> {
+        val mirrors = mirrors(customMirrors)
+        val candidates = downloadCandidates(original, customMirrors)
         if (candidates.size <= 1) return candidates
         val scored = candidates.map { url ->
-            val score = runCatching { probeSpeed(url) }.getOrDefault(0L)
+            val score = runCatching { probeSpeed(url, mirrors) }.getOrDefault(0L)
             url to score
         }
         // 探测成功的（score > 0）按速度降序；失败的全部保留在后，顺序不变（仍可作后备）
@@ -127,10 +143,15 @@ object ApkUpdater {
      *
      * 镜像本身就是国内入口，绕开用户代理；直连则尊重系统代理设置。
      */
-    private fun probeSpeed(url: String, probeBytes: Int = 512 * 1024, timeoutMs: Int = 8_000): Long {
+    private fun probeSpeed(
+        url: String,
+        mirrors: List<String> = MIRRORS,
+        probeBytes: Int = 512 * 1024,
+        timeoutMs: Int = 8_000,
+    ): Long {
         var conn: java.net.HttpURLConnection? = null
         try {
-            val isMirror = MIRRORS.any { url.startsWith(it) }
+            val isMirror = mirrors.any { url.startsWith(it) }
             val opened = if (isMirror) {
                 java.net.URL(url).openConnection(java.net.Proxy.NO_PROXY)
             } else {

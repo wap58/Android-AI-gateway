@@ -65,6 +65,7 @@ class LoomyProvider(
                         if (it.reasoning) put("reasoning", "1")
                         if (it.toolCall) put("tool_call", "1")
                         if (it.attachment) put("attachment", "1")
+                        if (it.audio) put("audio", "1")
                     },
                 )
             },
