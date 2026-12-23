@@ -36,4 +36,11 @@ data class UpstreamError(
     val kind: ErrorKind,
     val message: String,
     val code: Long = 0,
+    /**
+     * 这个错误意味着「当前账号被上游单独风控」时给出的冷却毫秒数（0 = 不冷却）。
+     *
+     * 目前只有 Marvis `4100404` 用：上游按账号+设备+出口判定，同号重试只会加重拦截，
+     * 但换号是有效的 → 网关应把这个账号冷却一段时间并在本轮换别的号继续试。
+     */
+    val accountCooldownMs: Long = 0,
 )

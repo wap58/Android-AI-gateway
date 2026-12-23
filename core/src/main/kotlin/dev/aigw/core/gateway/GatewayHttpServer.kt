@@ -844,6 +844,19 @@ class GatewayHttpServer(
                         gateHandle.release()
                         break
                     }
+                    // 账号级风控冷却（如 Marvis 4100404）：冷却该号 60 秒，本轮直接换号继续试
+                    // （同号重试只会加重拦截；换号是有效的）
+                    if (failure.accountCooldownMs > 0) {
+                        engine.accountCooldownOf().markCooling(currentRoute.providerId, account.uid, failure.accountCooldownMs)
+                        log(
+                            "账号被上游风控，冷却 ${failure.accountCooldownMs / 1000} 秒（${currentRoute.providerId}/" +
+                                "${account.nickname.ifEmpty { account.uid }}）：${failure.message}",
+                        )
+                        providerLastError = failure.message
+                        lastHttpStatus = call.status
+                        gateHandle.release()
+                        continue
+                    }
                     // 到这里才是上游侧错误：计入熔断与健康指标
                     cb.recordFailure()
                     pMetrics.record(false, elapsed, failure.kind.name)
@@ -877,6 +890,19 @@ class GatewayHttpServer(
                         engine.logVerbose("返回原文", call.errorBody)
                     }
                     call.close()
+
+                    // 账号级风控冷却（如 Marvis 4100404）：冷却该号，本轮换号继续试（不计熔断、不换供应商）
+                    if (error.accountCooldownMs > 0) {
+                        engine.accountCooldownOf().markCooling(currentRoute.providerId, account.uid, error.accountCooldownMs)
+                        log(
+                            "账号被上游风控，冷却 ${error.accountCooldownMs / 1000} 秒（${currentRoute.providerId}/" +
+                                "${account.nickname.ifEmpty { account.uid }}）：${error.message}",
+                        )
+                        providerLastError = error.message
+                        lastHttpStatus = call.status
+                        gateHandle.release()
+                        continue
+                    }
 
                     // 错误决策：客户端不可重试错误（400/审核）立即中断返回客户端，不重试不换家
                     val decision = dev.aigw.core.failover.ClassifiedError(
@@ -949,6 +975,7 @@ class GatewayHttpServer(
                 // 成功链路：记录熔断器成功与度量指标，模型统一归一化为客户端请求的名称
                 cb.recordSuccess()
                 engine.modelCooldownOf().clear(currentRoute.providerId, resolvedModel)
+                engine.accountCooldownOf().clear(currentRoute.providerId, account.uid)
                 pMetrics.record(true, System.currentTimeMillis() - attemptStart)
                 val transparentModel = requestedModel
 
@@ -999,6 +1026,17 @@ class GatewayHttpServer(
             // 原先一律写「无可用账号」，与括号里的「可用 N」自相矛盾，改为如实描述。
             val errDetail = when {
                 providerLastError.isNotEmpty() -> providerLastError
+                // 有号但全在风控冷却里：如实说「风控冷却，约 N 秒后再试」，不给一句「无可用账号」让人去查凭证
+                summary.usable > 0 && run {
+                    val cooling = engine.accountCooldownOf().snapshot()
+                        .filterKeys { it.startsWith("${currentRoute.providerId}/") }
+                    cooling.isNotEmpty()
+                } -> {
+                    val cooling = engine.accountCooldownOf().snapshot()
+                        .filterKeys { it.startsWith("${currentRoute.providerId}/") }
+                    val waitSec = (cooling.values.maxOrNull() ?: 0L) / 1000
+                    "账号被上游风控冷却中（${cooling.size} 个，最长约 ${waitSec} 秒后自动恢复）"
+                }
                 summary.usable > 0 ->
                     "本次未取到账号（总数: ${summary.total}，可用: ${summary.usable}，可能都在途/已试过）"
                 else ->

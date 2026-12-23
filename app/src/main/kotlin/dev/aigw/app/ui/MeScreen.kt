@@ -114,7 +114,7 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
 
         EditorialGroupHeader("", "核心功能偏好")
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            EditorialRow("", "接入设置", "端口与 API Key", ":${state.port}") { open(SubPage.ApiSettings) }
+            EditorialRow("", "接入设置", "端口与 API Key", "${state.port}") { open(SubPage.ApiSettings) }
             EditorialRow(
                 "",
                 "安全防护",

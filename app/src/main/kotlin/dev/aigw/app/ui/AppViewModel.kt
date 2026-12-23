@@ -2295,7 +2295,18 @@ class AppViewModel(
                             return@launch
                         }
                         val err = dev.aigw.app.update.ApkUpdater.install(app, uri)
-                        if (err != null) notice(err)
+                        if (err != null) {
+                            notice(err)
+                            return@launch
+                        }
+                        // 更新只留当前这一个包：把 Download/TYD 里的历史版本清掉（留着本次安装的这个）
+                        launch {
+                            val removed = withContext(Dispatchers.IO) {
+                                runCatching { dev.aigw.app.update.ApkUpdater.cleanupOldDownloads(app, uri) }
+                                    .getOrDefault(0)
+                            }
+                            if (removed > 0) notice("已清理 $removed 个历史安装包")
+                        }
                         return@launch
                     }
                     is dev.aigw.app.update.ApkUpdater.DownloadState.Failed -> {

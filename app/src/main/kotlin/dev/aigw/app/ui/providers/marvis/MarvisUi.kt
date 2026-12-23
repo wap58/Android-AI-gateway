@@ -26,6 +26,7 @@ import dev.aigw.app.ui.SectionLabel
 import dev.aigw.app.ui.providers.ProviderUi
 import dev.aigw.app.ui.providers.ProviderUiActions
 import dev.aigw.core.pool.AccountStatus
+import com.google.gson.JsonObject
 import dev.aigw.core.provider.marvis.MarvisConstants
 
 /**
@@ -157,7 +158,18 @@ object MarvisUi : ProviderUi {
                 OutlinedButton(onClick = { actions.onRefreshCredits(id, status.uid) }) {
                     Text("刷新额度")
                 }
+                OutlinedButton(
+                    onClick = { actions.onAction(id, status.uid, MarvisConstants.ACTION_ROTATE_DEVICE, JsonObject()) },
+                ) {
+                    Text("更换设备指纹")
+                }
             }
+            Text(
+                text = "被风控拦截（4100404）时点「更换设备指纹」：换一台设备（新 MAC / 新 qimei36）再试；" +
+                    "多账号会自动切换被风控的账号，单账号冷却 60 秒后再试。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

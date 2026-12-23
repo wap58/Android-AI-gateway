@@ -12,6 +12,7 @@ import dev.aigw.core.provider.FailedChatCall
 import dev.aigw.core.provider.OpenAiSseAggregator
 import dev.aigw.core.provider.Provider
 import dev.aigw.core.provider.ProviderAccount
+import dev.aigw.core.provider.ProviderActionResult
 import dev.aigw.core.provider.ProviderCapability
 import dev.aigw.core.provider.ProviderHooks
 import dev.aigw.core.provider.ProviderModel
@@ -286,6 +287,25 @@ class MarvisProvider(
         return FailedChatCall(0, "Marvis 请求失败（重试耗尽）")
     }
 
+    /**
+     * 换一台「设备」：epoch +1，丢掉 qimei36 缓存（下一次请求按新 MAC 重新申请指纹、出新票）。
+     *
+     * 对照参考实现 `rotateDevice`：同一个 qimei36 被上游判过风控后继续用，换票也没用；
+     * 换一枚设备码再试才有机会解除。返回新的 secret（UI 侧走 updateAccountSecret 落盘）。
+     */
+    fun rotateDevice(secret: String): String? {
+        val cred = MarvisAccount.parse(secret) ?: return null
+        val next = cred.withEpoch(cred.epoch + 1)
+        return next.toJson()
+    }
+
+    override fun performAction(account: ProviderAccount, action: String, payload: JsonObject): ProviderActionResult {
+        if (action != MarvisConstants.ACTION_ROTATE_DEVICE) return ProviderActionResult.unsupported(action)
+        val next = rotateDevice(account.secret) ?: return ProviderActionResult.failure("凭证无法解析")
+        hooks.onAccountUpdated(account.copy(secret = next))
+        return ProviderActionResult.success("已更换设备指纹（第 ${MarvisAccount.parse(next)?.epoch} 台设备），请重试对话")
+    }
+
     override fun classify(status: Int, body: String): UpstreamError {
         val message = runCatching {
             val o = JsonParser.parseString(body).asJsonObject
@@ -297,7 +317,12 @@ class MarvisProvider(
             status == 401 || body.contains("4100403") || body.contains("登录态过期") ->
                 UpstreamError(ErrorKind.SESSION_DEAD, message.ifEmpty { "登录态已过期，请重新登录" })
             body.contains("4100404") || body.contains("风控拦截") ->
-                UpstreamError(ErrorKind.SOFT_RATE, message.ifEmpty { "上游风控拦截（4100404），请稍后再试" })
+                // 账号级风控：冷却该账号 60 秒（换号有效，同号重试只会加重拦截）
+                UpstreamError(
+                    ErrorKind.SOFT_RATE,
+                    message.ifEmpty { "上游风控拦截（4100404），该账号已暂停 60 秒" },
+                    accountCooldownMs = MarvisConstants.RISK_COOLDOWN_MS,
+                )
             body.contains("4100406") ->
                 UpstreamError(ErrorKind.CLIENT, message.ifEmpty { "上游内容过滤拒绝（4100406）" })
             status == 429 || body.contains("3000101") ->

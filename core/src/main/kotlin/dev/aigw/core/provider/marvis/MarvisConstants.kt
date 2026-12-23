@@ -56,6 +56,17 @@ object MarvisConstants {
     const val QIMEI_APP_KEY = "0WIN06Y06DKV1IUQ"
     const val QIMEI_BUS_ID = "marvis"
 
+    /**
+     * 4100404 风控冷却时长（对照参考实现 `mod1900/marvis-gateway`：`RISK_COOLDOWN_MS = 60_000`）。
+     *
+     * 上游按账号 + 设备指纹 + 出口 IP 判定；被拦后继续请求只会把风控坐实，
+     * 冷却期内选号应跳过该账号（有别的号就自动用它）。
+     */
+    const val RISK_COOLDOWN_MS = 60_000L
+
+    /** Marvis 专属动作：换一台「设备」（epoch+1，丢掉 qimei36 缓存），被 4100404 风控时用。 */
+    const val ACTION_ROTATE_DEVICE = "marvis_rotate_device"
+
     const val CONNECT_TIMEOUT_MS = 20_000
     const val READ_TIMEOUT_MS = 300_000
 

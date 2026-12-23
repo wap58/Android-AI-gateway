@@ -1,11 +1,13 @@
 package dev.aigw.app.update
 
 import android.app.DownloadManager
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 
 /**
@@ -249,6 +251,88 @@ object ApkUpdater {
         data object Running : DownloadState
         data object Done : DownloadState
         data class Failed(val message: String) : DownloadState
+    }
+
+    /**
+     * 清理下载目录里「过期的天元鼎安装包」。
+     *
+     * 每次在线更新都会在 `Download/TYD` 留一个 `tianyuanding-*.apk`，累积几十个很占空间。
+     * 规则：
+     *  - **保留**：本次安装用的那个（`keep`）与 DownloadManager 里状态不是成功的（还在下/下载中）；
+     *  - DownloadManager 里有记录的旧条目 → `remove(id)` 让系统把文件删掉；
+     *  - 没有 DownloadManager 记录、但文件还在（手动下载 / 记录被清）的 `tianyuanding-*.apk`
+     *    → 用 MediaStore 按路径删（Android 10+ 应用管不到公共目录的原生 File 删，只能走 MediaStore）。
+     *
+     * 只删 `Download/TYD` 下文件名以 `tianyuanding-` 开头、以 `.apk` 结尾的；其它文件一概不动。
+     * 整个过程包在 runCatching 里：清理失败绝不能影响更新本身。
+     *
+     * @param keepUri 本次要安装的那个 APK 的 URI（不删它）
+     * @return 删掉的文件数（估算，仅用于日志/提示）
+     */
+    fun cleanupOldDownloads(context: Context, keepUri: Uri?): Int {
+        var removed = 0
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+        val active = activeDownloadId
+        // 1) DownloadManager 记录：成功的旧条目 remove（系统会把文件一起删）
+        if (dm != null) {
+            val query = DownloadManager.Query()
+            runCatching {
+                dm.query(query)?.use { c ->
+                    val idIdx = c.getColumnIndex(DownloadManager.COLUMN_ID)
+                    val uriIdx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                    val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                    while (c.moveToNext()) {
+                        val id = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                        val local = if (uriIdx >= 0) c.getString(uriIdx).orEmpty() else ""
+                        val status = if (statusIdx >= 0) c.getInt(statusIdx) else -1
+                        if (id == active) continue
+                        if (status != DownloadManager.STATUS_SUCCESSFUL) continue
+                        val path = Uri.parse(local).path.orEmpty()
+                        if (!isTyDUpdateApk(path)) continue
+                        if (keepUri != null && local == keepUri.toString()) continue
+                        if (keepUri != null && path == Uri.parse(keepUri.toString()).path) continue
+                        if (runCatching { dm.remove(id) }.getOrDefault(0) > 0) removed++
+                    }
+                }
+            }
+        }
+        // 2) 目录里已无 DM 记录的遗留文件（记录被清、手动放进去的）→ MediaStore 删
+        runCatching {
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+            val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME)
+            // 只查同名模式的条目：整库扫一遍太慢（Downloads 里可能有成百上千条）
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+            val args = arrayOf("tianyuanding-%.apk")
+            context.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
+                val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                while (c.moveToNext()) {
+                    val id = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                    val data = if (dataIdx >= 0) c.getString(dataIdx).orEmpty() else ""
+                    val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else ""
+                    if (id < 0) continue
+                    if (!isTyDUpdateApk(data.ifEmpty { name })) continue
+                    if (keepUri != null && data == Uri.parse(keepUri.toString()).path) continue
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    if (runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)) removed++
+                }
+            }
+        }
+        return removed
+    }
+
+    /** 是不是 `Download/TYD` 下的天元鼎更新包（只看路径/文件名，不碰别的文件）。 */
+    private fun isTyDUpdateApk(pathOrName: String): Boolean {
+        val p = pathOrName.replace('\\', '/')
+        val name = p.substringAfterLast('/')
+        if (!name.startsWith("tianyuanding-") || !name.endsWith(".apk", ignoreCase = true)) return false
+        // 目录要求：只要路径带 /Download/TYD/ 或就只有文件名
+        return p.contains("/Download/TYD/", ignoreCase = true) || p.equals(name)
     }
 
     /**

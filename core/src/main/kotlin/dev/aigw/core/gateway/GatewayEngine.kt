@@ -390,6 +390,14 @@ class GatewayEngine(
     /** 模型级冷却表：该 (供应商, 模型) 暂时不可用时直接跳过，换号无意义。仅内存。 */
     private val modelCooldown = dev.aigw.core.failover.ModelCooldownTracker(nowMillis)
 
+    /**
+     * 账号级风控冷却表（Marvis `4100404` 这类）：冷却期内选号跳过该账号。
+     *
+     * 与模型冷却的分工：模型冷却挡「所有号撞同一道墙」；账号冷却挡「某个号被上游单独风控」——
+     * 此时换号是有效的，所以只跳过该号、不换供应商。
+     */
+    private val accountCooldown = dev.aigw.core.failover.AccountCooldownTracker(nowMillis)
+
     /** 上游请求并发闸门：配置随 failoverSettings 动态生效。 */
     val concurrencyGate = dev.aigw.core.failover.ConcurrencyGate { failoverSettings.concurrency }
 
@@ -851,6 +859,8 @@ class GatewayEngine(
         providerMetrics.computeIfAbsent(providerId) { dev.aigw.core.failover.ProviderMetricsTracker() }
 
     fun modelCooldownOf(): dev.aigw.core.failover.ModelCooldownTracker = modelCooldown
+
+    fun accountCooldownOf(): dev.aigw.core.failover.AccountCooldownTracker = accountCooldown
 
     // ------------------------------------------------------------------ 模型开放名单
 
@@ -2624,13 +2634,20 @@ class GatewayEngine(
         val cfg = failoverSettings.concurrency
         val inFlight: (String) -> Int = { uid -> concurrencyGate.inFlightOf("$providerId/$uid") }
         val maxPer = cfg.maxPerAccount
-        if (region == null) return pool.pickDetailed(providerId, exclude, inFlight, maxPer).first
+        // 账号级风控冷却（如 Marvis 4100404）：冷却期内不选它，让别的号顶上
+        val cooled: (String) -> Boolean = { uid -> accountCooldown.isCooling(providerId, uid) }
+        if (region == null) {
+            // 冷却中的号直接并进 exclude（全部冷却时 pick 自然返回 null，由调用方给出「都在冷却」的提示）
+            val cooling = pool.accounts(providerId).filter { cooled(it.uid) }.map { it.uid }.toSet()
+            return pool.pickDetailed(providerId, exclude + cooling, inFlight, maxPer).first
+        }
         val regionAware = registry.get(providerId) as? dev.aigw.core.provider.RegionAwareSupport
             ?: return pool.pickDetailed(providerId, exclude, inFlight, maxPer).first
         // 一次取状态快照（单次加锁），避免对每个账号各加一次读锁
         val statusByUid = pool.statuses(providerId).associateBy { it.uid }
         return pool.accounts(providerId)
             .filter { account -> account.uid !in exclude }
+            .filter { account -> !cooled(account.uid) }
             .filter { account -> statusByUid[account.uid]?.usable == true }
             .filter { account -> regionAware.regionOf(account) == region }
             .filter { account -> inFlight(account.uid) < maxPer }
