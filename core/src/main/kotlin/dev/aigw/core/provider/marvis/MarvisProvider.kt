@@ -156,11 +156,15 @@ class MarvisProvider(
         val cred = accountOf(account) ?: return null
         var changed = false
         var current = cred
-        // 设备指纹缺失时申请（按账号固定，之后固定复用）
-        if (current.qimei36.length != 36 && !MarvisSnowflake.QIMEI_PATTERN.matches(current.qimei36)) {
-            val fresh = MarvisSnowflake.obtain(current.openid, current.epoch, nowMillis())
-            current = current.withQimei(fresh)
-            changed = true
+        // 设备指纹缺失时申请（按账号固定，之后固定复用）；已有官方真指纹时不再申请
+        if (current.officialQimei36.isEmpty() &&
+            !MarvisSnowflake.QIMEI_PATTERN.matches(current.qimei36)
+        ) {
+            val fresh = runCatching { MarvisSnowflake.obtain(current.openid, current.epoch, nowMillis()) }.getOrNull()
+            if (fresh != null) {
+                current = current.withQimei(fresh)
+                changed = true
+            }
         }
         val expiring = current.expiresAt > 0 && current.expiresAt - nowMillis() <= skewSeconds * 1000
         if (expiring || current.accessToken.isBlank()) {
@@ -207,7 +211,9 @@ class MarvisProvider(
         // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
         val prepared = MarvisRequestNormalizer.prepare(root, slot)
 
-        val qimei = cred.qimei36.takeIf { it.length == 36 }
+        // 设备指纹优先级：用户填入的**官方客户端真指纹** > 账号缓存 > snowflake 申请（第三方脚本同款，
+        // 上游 2026-12-23 实测一律 4100404，仅作兜底）
+        val qimei = qimei36For(cred)
             ?: runCatching { MarvisSnowflake.obtain(cred.openid, cred.epoch, nowMillis()) }.getOrNull()
             ?: return FailedChatCall(503, "设备指纹（qimei36）申请失败：没有设备指纹就无法签出上游认可的 uskey")
 
@@ -295,11 +301,31 @@ class MarvisProvider(
      */
     fun rotateDevice(secret: String): String? {
         val cred = MarvisAccount.parse(secret) ?: return null
-        val next = cred.withEpoch(cred.epoch + 1)
+        // 换「设备代号」只对 snowflake 派生的虚拟设备有意义；官方真指纹是硬件绑定的，换不掉，
+        // 调换设备对官方指纹反而无效（还会把有用的指纹清掉）→ 保留 officialQimei36
+        val next = cred.withEpoch(cred.epoch + 1).copy(
+            officialQimei36 = cred.officialQimei36,
+        )
         return next.toJson()
     }
 
+    /** 取账号可用指纹：官方真指纹优先，其次账号缓存（需符合 qimei36 格式）。 */
+    private fun qimei36For(cred: MarvisAccount): String? =
+        // 官方值是宽松 36 位 hex；账号缓存是 snowflake 派生的严格形态
+        cred.officialQimei36.takeIf { MarvisSnowflake.OFFICIAL_QIMEI_PATTERN.matches(it) }
+            ?: cred.qimei36.takeIf { MarvisSnowflake.QIMEI_PATTERN.matches(it) }
+
     override fun performAction(account: ProviderAccount, action: String, payload: JsonObject): ProviderActionResult {
+        if (action == MarvisConstants.ACTION_SET_QIMEI) {
+            val value = payload.str("qimei36").trim()
+            if (!MarvisSnowflake.OFFICIAL_QIMEI_PATTERN.matches(value)) {
+                return ProviderActionResult.failure("设备指纹格式不对：需要 36 位十六进制（官方客户端 getQimei 返回的那串）")
+            }
+            val cred = MarvisAccount.parse(account.secret) ?: return ProviderActionResult.failure("凭证无法解析")
+            val next = cred.withOfficialQimei(value)
+            hooks.onAccountUpdated(account.copy(secret = next.toJson()))
+            return ProviderActionResult.success("已保存官方设备指纹，请重试对话")
+        }
         if (action != MarvisConstants.ACTION_ROTATE_DEVICE) return ProviderActionResult.unsupported(action)
         val next = rotateDevice(account.secret) ?: return ProviderActionResult.failure("凭证无法解析")
         hooks.onAccountUpdated(account.copy(secret = next))

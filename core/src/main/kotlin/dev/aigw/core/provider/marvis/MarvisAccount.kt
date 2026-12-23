@@ -23,7 +23,15 @@ data class MarvisAccount(
     val epoch: Int = 0,
     /** 每个账号的 qimei36 缓存（申请一次后固定）。 */
     val qimei36: String = "",
+    /**
+     * 用户从**官方客户端**取得的真设备指纹（36 位十六进制）。
+     *
+     * 上游 2026-11-18 起只认官方 Beacon SDK 算出的指纹，第三方脚本向 snowflake 申请的
+     * 一律 4100404（2026-12-23 对照结论：形状和指纹缺一不可）。非空时优先于 [qimei36]。
+     */
+    val officialQimei36: String = "",
 ) {
+    fun withOfficialQimei(value: String): MarvisAccount = copy(officialQimei36 = value)
     fun withTokens(access: String, refresh: String, expires: Long): MarvisAccount =
         copy(accessToken = access, refreshToken = refresh, expiresAt = expires)
 
@@ -45,6 +53,7 @@ data class MarvisAccount(
         addProperty("avatar", avatar)
         addProperty("epoch", epoch)
         addProperty("qimei36", qimei36)
+        if (officialQimei36.isNotEmpty()) addProperty("officialQimei36", officialQimei36)
     }.toString()
 
     companion object {
@@ -64,6 +73,7 @@ data class MarvisAccount(
                 avatar = o.str("avatar"),
                 epoch = runCatching { o.get("epoch").asInt }.getOrDefault(0),
                 qimei36 = o.str("qimei36"),
+                officialQimei36 = o.str("officialQimei36"),
             )
         }
 

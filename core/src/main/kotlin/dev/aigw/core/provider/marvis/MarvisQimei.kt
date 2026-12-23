@@ -113,6 +113,12 @@ object MarvisSnowflake {
 
     val QIMEI_PATTERN = Regex("^[0-9A-Fa-f]{24}3000[0-9A-Fa-f]{8}$")
 
+    /**
+     * 官方 Beacon SDK 算出的 qimei36：32 位 hex + 4 位 hex（deviceId 形态）。
+     * 官方值不一定满足 snowflake 的 `...3000...` 段，校验时用宽松版。
+     */
+    val OFFICIAL_QIMEI_PATTERN = Regex("^[0-9A-Fa-f]{32,40}$")
+
     /** 申请一次；返回 36 个 hex 字符的 qimei36。失败抛异常。 */
     fun obtain(openid: String, epoch: Int = 0, nowMs: Long = System.currentTimeMillis(), nano: Long = System.nanoTime()): String {
         val mac = macForOpenid(openid, epoch)

@@ -295,9 +295,12 @@ class MarvisAuth(
             addProperty("guid", account.guid)
             addProperty("uskey", ticket)
             addProperty("nonce", identity.nonce)
-            addProperty("reqScene", 1)
+            // ★ 新形状 agent_chat：reqScene 必须是 0，并带 clientPlatform / clientPlatformVersion（2026-12-23 对齐官方观测值）
+            addProperty("reqScene", MarvisConstants.CHAT_REQ_SCENE)
             addProperty("taskType", "user")
             addProperty("clientVersion", MarvisConstants.CLIENT_AGENT_VERSION)
+            addProperty("clientPlatform", MarvisConstants.CLIENT_PLATFORM)
+            addProperty("clientPlatformVersion", MarvisConstants.CLIENT_PLATFORM_VERSION)
             addProperty("isIoa", false)
         }.toString()
         return mapOf(
@@ -322,8 +325,10 @@ class MarvisAuth(
             "Marvis-Response-ID" to identity.responseId,
             "Marvis-Scene" to identity.scene,
             "Marvis-Protocol-Version" to "1000",
+            "Marvis-Nonce" to identity.nonce,
             "X-Device-GUID" to account.guid,
-            "Ual-Access-Requestid" to UUID.randomUUID().toString(),
+            // 新形状：Requestid 与 marvisResponseID 用同一个（参考实现：Ual-Access-Requestid = responseId）
+            "Ual-Access-Requestid" to identity.responseId,
             "Ual-Access-MarvisExt" to ext,
         )
     }

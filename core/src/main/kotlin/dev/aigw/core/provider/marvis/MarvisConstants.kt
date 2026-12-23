@@ -39,12 +39,24 @@ object MarvisConstants {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Marvis/1.60.3300.408 Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36"
 
-    /** 官方客户端 MarvisAgent 实测值（MarvisExt 用这一组）。 */
-    const val CLIENT_AGENT_VERSION = "1.60.3400.795"
-    const val CLIENT_OS_VERSION = "Windows-10-10.0.19045"
+    /**
+     * 官方客户端 MarvisAgent 观测值（MarvisExt 用这一组）。
+     *
+     * 2026-12-23 对照最新 fork（magpie-marvis）更新：Windows 版
+     * `clientVersion 1.60.3800.870` / `platformVersion 1.60.3800.92` /
+     * `osVersion Windows-10-10.0.26200`，并补 `clientPlatform / clientPlatformVersion`。
+     * 形状与旧值混用会被判 4100404——「形状和指纹缺一不可」。
+     */
+    const val CLIENT_AGENT_VERSION = "1.60.3800.870"
+    const val CLIENT_OS_VERSION = "Windows-10-10.0.26200"
+    const val CLIENT_PLATFORM = "Windows"
+    const val CLIENT_PLATFORM_VERSION = "1.60.3800.92"
 
     /** 对话链路的 `Ual-Access-Login-Type`：固定 6（PC 客户端）。 */
     const val CHAT_LOGIN_TYPE = "6"
+
+    /** `MarvisExt.reqScene`：agent_chat 新形状必须为 0（旧形状是 1）。 */
+    const val CHAT_REQ_SCENE = 0
 
     /** 上游内容过滤拦 system 首行时用的兜底句（不含任何 agent 产品名）。 */
     const val FALLBACK_FIRST_LINE = "你是运行在开发者终端里的编程助手"
@@ -66,6 +78,15 @@ object MarvisConstants {
 
     /** Marvis 专属动作：换一台「设备」（epoch+1，丢掉 qimei36 缓存），被 4100404 风控时用。 */
     const val ACTION_ROTATE_DEVICE = "marvis_rotate_device"
+
+    /**
+     * Marvis 专属动作：写入**官方客户端算出的真 qimei36**。
+     *
+     * 上游 2026-11-18 起按「官方 Beacon SDK 生成的设备指纹 + 新请求形状」双重校验，
+     * 第三方脚本向 snowflake 申请的指纹实测一律 4100404（2026-12-23 对照结论）。
+     * payload: `{"qimei36": "<36 位十六进制>"}`。
+     */
+    const val ACTION_SET_QIMEI = "marvis_set_qimei"
 
     const val CONNECT_TIMEOUT_MS = 20_000
     const val READ_TIMEOUT_MS = 300_000
@@ -179,8 +200,9 @@ object MarvisConstants {
             /** 每次请求一组新的 id —— 票据是一次性的，重试不能复用旧票。 */
             fun fresh(model: String): RequestIdentity = RequestIdentity(
                 agentTag = "main",
-                conversationId = "conv_" + java.util.UUID.randomUUID().toString().replace("-", ""),
-                responseId = "resp_" + java.util.UUID.randomUUID().toString().replace("-", ""),
+                // 官方/magpie 实测值：原样 UUID（不带 conv_/resp_ 前缀）。带前缀会被上游判形状不对（4100404）
+                conversationId = java.util.UUID.randomUUID().toString(),
+                responseId = java.util.UUID.randomUUID().toString(),
                 scene = "agent_chat",
                 model = model,
                 nonce = java.util.UUID.randomUUID().toString(),

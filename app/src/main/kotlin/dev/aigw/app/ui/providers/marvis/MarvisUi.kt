@@ -170,6 +170,34 @@ object MarvisUi : ProviderUi {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            // 官方真设备指纹：上游 2026-11-18 起只认官方客户端 Beacon SDK 算出的 qimei36，
+            // 第三方向 snowflake 申请的指纹实测一律 4100404（形状和指纹缺一不可）。
+            var qimei by remember { mutableStateOf("") }
+            Text(
+                text = "官方设备指纹（qimei36，可选）：填官方 Marvis 客户端算出的 36 位值，" +
+                    "否则用自动申请的指纹（容易被风控拦）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = qimei,
+                onValueChange = { qimei = it.trim() },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("官方 qimei36（36 位十六进制）") },
+            )
+            OutlinedButton(
+                onClick = {
+                    actions.onAction(
+                        id, status.uid, MarvisConstants.ACTION_SET_QIMEI,
+                        JsonObject().apply { addProperty("qimei36", qimei) },
+                    )
+                },
+                enabled = qimei.length == 36,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("保存官方设备指纹")
+            }
         }
     }
 }
