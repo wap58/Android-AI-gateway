@@ -6,6 +6,7 @@ import dev.aigw.core.provider.codebuddy.CodeBuddyProvider
 import dev.aigw.core.provider.doubaowork.DoubaoWorkProvider
 import dev.aigw.core.provider.lingxi.LingxiProvider
 import dev.aigw.core.provider.loomy.LoomyProvider
+import dev.aigw.core.provider.marvis.MarvisAccount
 import dev.aigw.core.provider.marvis.MarvisConstants
 import dev.aigw.core.provider.marvis.MarvisProvider
 import dev.aigw.core.provider.autoclaw.AutoClawProvider
@@ -100,6 +101,17 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
             hooks = engine.hooks,
             loginTypeOf = {
                 MarvisConstants.LoginType.from(engine.providerSettings(MarvisConstants.ID).option("loginType", "qq"))
+            },
+            // 每请求新 qimei36 备用模式（选项 freshQimei=1）：一码一号，同码多号立刻被封；
+            // 每请求现申请新码可过（2026-12-24 对照实测）。
+            freshQimeiProvider = { engine.providerSettings(MarvisConstants.ID).option("freshQimei", "0") == "1" },
+            // 一码一号查重：同一枚官方 qimei36 已被别的账号占用就拒绝保存。
+            otherQimeiOwners = { qimei36, uid ->
+                engine.pool.accounts(MarvisConstants.ID).count { other ->
+                    if (other.uid == uid) return@count false
+                    val cred = MarvisAccount.parse(other.secret) ?: return@count false
+                    cred.officialQimei36.equals(qimei36, ignoreCase = true)
+                }
             },
         ),
     )

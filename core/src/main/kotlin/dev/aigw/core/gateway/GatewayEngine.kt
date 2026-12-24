@@ -398,6 +398,12 @@ class GatewayEngine(
      */
     private val accountCooldown = dev.aigw.core.failover.AccountCooldownTracker(nowMillis)
 
+    /**
+     * 设备级风控暂停（Marvis 4100404）：按「设备指纹 + 出口 IP」判定，换号也无用，
+     * 整台设备暂停（10/20/40/80/120 分钟退避，落盘），暂停期内不再向任何账号发请求。
+     */
+    private val riskPause = dev.aigw.core.failover.RiskPauseTracker(store, nowMillis)
+
     /** 上游请求并发闸门：配置随 failoverSettings 动态生效。 */
     val concurrencyGate = dev.aigw.core.failover.ConcurrencyGate { failoverSettings.concurrency }
 
@@ -861,6 +867,8 @@ class GatewayEngine(
     fun modelCooldownOf(): dev.aigw.core.failover.ModelCooldownTracker = modelCooldown
 
     fun accountCooldownOf(): dev.aigw.core.failover.AccountCooldownTracker = accountCooldown
+
+    fun riskPauseOf(): dev.aigw.core.failover.RiskPauseTracker = riskPause
 
     // ------------------------------------------------------------------ 模型开放名单
 
@@ -2634,10 +2642,12 @@ class GatewayEngine(
         val cfg = failoverSettings.concurrency
         val inFlight: (String) -> Int = { uid -> concurrencyGate.inFlightOf("$providerId/$uid") }
         val maxPer = cfg.maxPerAccount
-        // 账号级风控冷却（如 Marvis 4100404）：冷却期内不选它，让别的号顶上
-        val cooled: (String) -> Boolean = { uid -> accountCooldown.isCooling(providerId, uid) }
+        // 账号级风控（Marvis 4100404，一码一号）：暂停中的号跳过，让别的号顶上（不连坐）
+        val cooled: (String) -> Boolean = { uid ->
+            accountCooldown.isCooling(providerId, uid) || riskPause.isPaused("$providerId/$uid")
+        }
         if (region == null) {
-            // 冷却中的号直接并进 exclude（全部冷却时 pick 自然返回 null，由调用方给出「都在冷却」的提示）
+            // 冷却/暂停中的号直接并进 exclude（全部不可用时 pick 自然返回 null）
             val cooling = pool.accounts(providerId).filter { cooled(it.uid) }.map { it.uid }.toSet()
             return pool.pickDetailed(providerId, exclude + cooling, inFlight, maxPer).first
         }

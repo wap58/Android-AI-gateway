@@ -21,10 +21,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
 import dev.aigw.app.ui.SectionCard
 import dev.aigw.app.ui.SectionLabel
 import dev.aigw.app.ui.providers.ProviderUi
 import dev.aigw.app.ui.providers.ProviderUiActions
+import dev.aigw.core.gateway.ProviderSettings
 import dev.aigw.core.pool.AccountStatus
 import com.google.gson.JsonObject
 import dev.aigw.core.provider.marvis.MarvisConstants
@@ -47,6 +52,47 @@ object MarvisUi : ProviderUi {
 
     override fun description(): String =
         "腾讯 Marvis 马维斯（QQ/微信登录）：DeepSeek V4.1 Flash / HY-Vision，每天 1000 万计费 token"
+
+    /** 设置里的 option 键：每请求新 qimei36（备选方案；"1" 开，默认 0）。 */
+    private const val OPTION_FRESH_QIMEI = "freshQimei"
+
+    @Composable
+    override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
+        val freshOn = settings.options[OPTION_FRESH_QIMEI] == "1"
+        SectionCard(enterIndex = 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "每请求新设备指纹",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (freshOn)
+                            "已开启：忽略账号/全局官方指纹，每次请求向 snowflake 现申请一枚新 qimei36（多一次网络往返约 50–200ms）"
+                        else
+                            "关闭（默认）：用账号的官方 qimei36（一码一号）。开启后适用于「一个码只能给一个账号用」的场景：每请求新码不与其他账号共用",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = freshOn,
+                    onCheckedChange = { on ->
+                        onUpdate(
+                            settings.copy(
+                                options = settings.options + (OPTION_FRESH_QIMEI to if (on) "1" else "0"),
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
 
     @Composable
     override fun Icon(modifier: Modifier) {

@@ -844,16 +844,14 @@ class GatewayHttpServer(
                         gateHandle.release()
                         break
                     }
-                    // 账号级风控冷却（如 Marvis 4100404）：冷却该号 60 秒，本轮直接换号继续试
-                    // （同号重试只会加重拦截；换号是有效的）
+                    // 账号级风控（Marvis 4100404）：一枚 qimei36 只能给一个账号用（一码一号），
+                    // 该号被拦不影响别的号 → 只暂停这个账号并按 10/20/40/80/120 分钟退避，本轮换号继续。
                     if (failure.accountCooldownMs > 0) {
-                        engine.accountCooldownOf().markCooling(currentRoute.providerId, account.uid, failure.accountCooldownMs)
-                        log(
-                            "账号被上游风控，冷却 ${failure.accountCooldownMs / 1000} 秒（${currentRoute.providerId}/" +
-                                "${account.nickname.ifEmpty { account.uid }}）：${failure.message}",
-                        )
-                        providerLastError = failure.message
-                        lastHttpStatus = call.status
+                        val pauseKey = "${currentRoute.providerId}/${account.uid}"
+                        val pauseMs = engine.riskPauseOf().recordHit(pauseKey)
+                        val waitMin = (pauseMs + 59_999) / 60_000
+                        log("上游风控（$pauseKey）：该账号暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${failure.message}")
+                        providerLastError = "账号被上游风控（4100404），暂停约 $waitMin 分钟后自动恢复：${failure.message}"
                         gateHandle.release()
                         continue
                     }
@@ -891,14 +889,13 @@ class GatewayHttpServer(
                     }
                     call.close()
 
-                    // 账号级风控冷却（如 Marvis 4100404）：冷却该号，本轮换号继续试（不计熔断、不换供应商）
+                    // 账号级风控（Marvis 4100404）：一码一号，只暂停这个账号、本轮换号继续。
                     if (error.accountCooldownMs > 0) {
-                        engine.accountCooldownOf().markCooling(currentRoute.providerId, account.uid, error.accountCooldownMs)
-                        log(
-                            "账号被上游风控，冷却 ${error.accountCooldownMs / 1000} 秒（${currentRoute.providerId}/" +
-                                "${account.nickname.ifEmpty { account.uid }}）：${error.message}",
-                        )
-                        providerLastError = error.message
+                        val pauseKey = "${currentRoute.providerId}/${account.uid}"
+                        val pauseMs = engine.riskPauseOf().recordHit(pauseKey)
+                        val waitMin = (pauseMs + 59_999) / 60_000
+                        log("上游风控（$pauseKey）：该账号暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${error.message}")
+                        providerLastError = "账号被上游风控（4100404），暂停约 $waitMin 分钟后自动恢复：${error.message}"
                         lastHttpStatus = call.status
                         gateHandle.release()
                         continue
@@ -976,6 +973,7 @@ class GatewayHttpServer(
                 cb.recordSuccess()
                 engine.modelCooldownOf().clear(currentRoute.providerId, resolvedModel)
                 engine.accountCooldownOf().clear(currentRoute.providerId, account.uid)
+                engine.riskPauseOf().clear("${currentRoute.providerId}/${account.uid}")
                 pMetrics.record(true, System.currentTimeMillis() - attemptStart)
                 val transparentModel = requestedModel
 

@@ -42,6 +42,18 @@ class MarvisProvider(
     private val hooks: ProviderHooks = ProviderHooks(),
     private val ticketMinter: MarvisTicketMinter = MarvisBeaconTicket,
     private val loginTypeOf: () -> MarvisConstants.LoginType = { MarvisConstants.LoginType.QQ },
+    /**
+     * 「每请求新 qimei36」备用模式（选项 `freshQimei`）。
+     *
+     * 2026-12-24 实测规则：一枚 qimei36 只能给一个账号用（一码一号），同码多号立刻被封；
+     * 每请求现申请的新码连打可以过（try2223/magpie-marvis-2api 的对照结论）。
+     * 代价：每请求多一次 snowflake 往返（约 50–200ms），太频繁可能被 snowflake 限流。
+     */
+    private val freshQimeiProvider: () -> Boolean = { false },
+    /**
+     * 统计「除本账号外还有几个账号在用这枚官方 qimei36」。>0 时拒绝保存（一码一号防共用）。
+     */
+    private val otherQimeiOwners: (qimei36: String, uid: String) -> Int = { _, _ -> 0 },
 ) : Provider, WebLoginSupport {
 
     override val id: String = MarvisConstants.ID
@@ -211,11 +223,15 @@ class MarvisProvider(
         // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
         val prepared = MarvisRequestNormalizer.prepare(root, slot)
 
-        // 设备指纹优先级：用户填入的**官方客户端真指纹** > 账号缓存 > snowflake 申请（第三方脚本同款，
-        // 上游 2026-12-23 实测一律 4100404，仅作兜底）
-        val qimei = qimei36For(cred)
-            ?: runCatching { MarvisSnowflake.obtain(cred.openid, cred.epoch, nowMillis()) }.getOrNull()
-            ?: return FailedChatCall(503, "设备指纹（qimei36）申请失败：没有设备指纹就无法签出上游认可的 uskey")
+        // 设备指纹：
+        //   ① 选项 `freshQimei` 开 → 忽略固定值，每次随机 MAC 现申请一枚（一码一号的备用方案）；
+        //   ② 官方客户端真指纹（officialQimei36）→ 账号缓存 → snowflake 申请（旧兜底）
+        val qimei = if (freshQimeiProvider()) {
+            runCatching { MarvisSnowflake.obtain(cred.openid, cred.epoch, nowMillis(), randomMac = true) }.getOrNull()
+        } else {
+            qimei36For(cred)
+                ?: runCatching { MarvisSnowflake.obtain(cred.openid, cred.epoch, nowMillis()) }.getOrNull()
+        } ?: return FailedChatCall(503, "设备指纹（qimei36）申请失败：没有设备指纹就无法签出上游认可的 uskey")
 
         var refreshed = false
         var bodyText = prepared.toString()
@@ -322,6 +338,14 @@ class MarvisProvider(
                 return ProviderActionResult.failure("设备指纹格式不对：需要 36 位十六进制（官方客户端 getQimei 返回的那串）")
             }
             val cred = MarvisAccount.parse(account.secret) ?: return ProviderActionResult.failure("凭证无法解析")
+            // 一码一号：同一枚官方指纹不允许挂到第二个账号（共用会立刻被上游封，且连坐）
+            val owners = otherQimeiOwners(value, account.uid)
+            if (owners > 0) {
+                return ProviderActionResult.failure(
+                    "这枚 qimei36 已被另外 $owners 个账号使用：一码一号，同一个码多账号共用会立刻被上游风控封号。" +
+                        "请给每个账号配各自的官方指纹（在另一台机器上取一枚），或清空此账号的官方指纹改用「每请求新指纹」。",
+                )
+            }
             val next = cred.withOfficialQimei(value)
             hooks.onAccountUpdated(account.copy(secret = next.toJson()))
             return ProviderActionResult.success("已保存官方设备指纹，请重试对话")

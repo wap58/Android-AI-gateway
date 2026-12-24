@@ -119,9 +119,21 @@ object MarvisSnowflake {
      */
     val OFFICIAL_QIMEI_PATTERN = Regex("^[0-9A-Fa-f]{32,40}$")
 
-    /** 申请一次；返回 36 个 hex 字符的 qimei36。失败抛异常。 */
-    fun obtain(openid: String, epoch: Int = 0, nowMs: Long = System.currentTimeMillis(), nano: Long = System.nanoTime()): String {
-        val mac = macForOpenid(openid, epoch)
+    /**
+     * 申请一次；返回 36 个 hex 字符的 qimei36。失败抛异常。
+     *
+     * [randomMac] = true 时**随机生成一台新设备**（每请求换一枚新指纹的备用方案）：
+     * 2026-12-24 实测「一码一号」——同一枚 qimei 给多个账号用立马被封；
+     * 而每请求现申请的新码连打可过（try2223/magpie-marvis-2api 的对照结论）。
+     */
+    fun obtain(
+        openid: String,
+        epoch: Int = 0,
+        nowMs: Long = System.currentTimeMillis(),
+        nano: Long = System.nanoTime(),
+        randomMac: Boolean = false,
+    ): String {
+        val mac = if (randomMac) randomMacString() else macForOpenid(openid, epoch)
         val guid = MessageDigest.getInstance("MD5")
             .digest("qimei-experimental-mac-v1:$mac".toByteArray(Charsets.US_ASCII)).toHex().uppercase()
         // 时钟精度必须到 100ns 量级：只用毫秒的话签名里的 fraction_us 恒为整千，
@@ -211,6 +223,13 @@ object MarvisSnowflake {
         device[32] = guid.toByteArray(Charsets.US_ASCII)
         device[42] = "Synthetic Ethernet Adapter,6,$mac;".toByteArray(Charsets.US_ASCII)
         return device
+    }
+
+    private fun randomMacString(): String {
+        val mac = ByteArray(6).also { RANDOM.nextBytes(it) }
+        // 单播 + 本地管理位（首字节 bit0=0、bit1=1）：全零/多播 MAC 会被上游回占位响应
+        mac[0] = ((mac[0].toInt() and 0xfc) or 0x02).toByte()
+        return mac.toHex()
     }
 
     private fun randomBytes(size: Int): ByteArray = ByteArray(size).also { RANDOM.nextBytes(it) }
