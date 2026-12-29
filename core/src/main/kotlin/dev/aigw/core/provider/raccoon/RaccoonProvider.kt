@@ -161,9 +161,29 @@ class RaccoonProvider(
         // 追踪是否读到 EOF：读到 → 连接回池复用；没读到 → 断开，避免半截 body 污染池子
         val trackedSource = HttpSupport.tracked(conn.inputStream)
         if (contentType.contains("event-stream", ignoreCase = true)) {
+            // ★ 上游的限流/风控可能是「HTTP 200 + SSE 首帧就是 {"status":{"code":200113/200109...}}」：
+            //   直接返回 StreamingChatCall 的话，这段错误会被当正文透传，客户端只看到一句怪话，
+            //   网关也不会换号/冷却。所以先嗅必要的第一帧数据。
+            val source: java.io.InputStream = run {
+                val buf = java.io.BufferedInputStream(trackedSource, 16 * 1024)
+                buf.mark(1 shl 20)
+                val line = readLineUpTo(buf, 8 * 1024)
+                buf.reset()
+                val payload = line?.trim()?.removePrefix("data:")?.trim().orEmpty()
+                if (payload.isNotEmpty() && payload != "[DONE]") {
+                    val env = runCatching { JsonParser.parseString(payload).asJsonObject }.getOrNull()
+                    val code = env?.objOrNull("status")?.longOrNull("code") ?: 0L
+                    if (code != 0L) {
+                        runCatching { buf.close() }
+                        HttpSupport.release(conn, false)
+                        return StreamFailureChatCall(status, classify(429, payload))
+                    }
+                }
+                buf
+            }
             val translator = RaccoonSseTranslator(newCompletionId(), model, nowMillis() / 1000)
             val transformed = LineTransformStream(
-                source = trackedSource,
+                source = source,
                 transform = { line -> translator.translate(line) },
                 onFinish = { translator.close() },
             )
@@ -195,8 +215,13 @@ class RaccoonProvider(
             )
         val bizCode = parsed.objOrNull("status")?.longOrNull("code") ?: 0L
         if (bizCode != 0L) {
-            val message = extractMessage(text).ifEmpty { "上游业务错误（code=$bizCode）" }
-            return StreamFailureChatCall(status, UpstreamError(ErrorKind.CLIENT, message))
+            // 200 信封里的业务码：按 classify 归一（200113 短限流 / 200109 账号限制 / 2000xx 登录过期）
+            val err = classify(status, text)
+            return StreamFailureChatCall(
+                status,
+                if (err.kind == ErrorKind.CLIENT) err
+                else err.copy(message = err.message.ifEmpty { "上游业务错误（code=$bizCode）" }),
+            )
         }
         val completion = jsonToCompletion(parsed, model) ?: return StreamFailureChatCall(
             status,
@@ -279,6 +304,45 @@ class RaccoonProvider(
 
     override fun classify(status: Int, body: String): UpstreamError {
         val message = extractMessage(body).ifEmpty { "上游 HTTP $status" }
+        val biz = bizCodeOf(body)
+        // 业务码优先（上游 2026-12 起：429 里可能裹着 200113/200109 的 JSON 信封）
+        when (biz) {
+            // 200109：账号被临时限制（异常调用 / 非官方客户端）→ 整号冻结 4 小时（fork 实测值）
+            200109L, 200108L -> return UpstreamError(
+                ErrorKind.SOFT_RATE,
+                message.ifEmpty { "小浣熊账号被临时限制（$biz）" } + "；该账号已暂停 4 小时",
+                code = biz,
+                accountCooldownMs = ACCOUNT_RESTRICT_MS,
+                exactCooldown = true,
+            )
+            // 200113：短时限流（短时间内使用量较高）→ 该账号休息 60 秒，避免马上再撞
+            200113L -> return UpstreamError(
+                ErrorKind.SOFT_RATE,
+                "小浣熊短时限流（200113）" + (if (message.isNotEmpty()) "：$message" else "") + "；该账号暂停 60 秒",
+                code = biz,
+                accountCooldownMs = RATE_LIMIT_REST_MS,
+                exactCooldown = true,
+            )
+            // 200001/200003/200009：登录态过期
+            200001L, 200003L, 200009L -> return UpstreamError(
+                ErrorKind.SESSION_DEAD,
+                message.ifEmpty { "小浣熊登录已过期，请重新登录" },
+                code = biz,
+            )
+        }
+        // 无业务码但文案里是风控限制（「异常调用」「暂时受限」）→ 同 200109
+        if (message.contains("异常调用") || message.contains("暂时受限") || message.contains("非官方客户端")) {
+            return UpstreamError(
+                ErrorKind.SOFT_RATE,
+                "$message；该账号已暂停 4 小时",
+                code = biz,
+                accountCooldownMs = ACCOUNT_RESTRICT_MS,
+                exactCooldown = true,
+            )
+        }
+        if (message.contains("积分余额不足") || message.contains("余额不足")) {
+            return UpstreamError(ErrorKind.QUOTA, message, code = biz)
+        }
         val kind = when {
             status == 401 || status == 403 -> ErrorKind.SESSION_DEAD
             status == 402 -> ErrorKind.QUOTA
@@ -287,7 +351,19 @@ class RaccoonProvider(
             status in 500..599 -> ErrorKind.SERVER
             else -> ErrorKind.CLIENT
         }
-        return UpstreamError(kind, message)
+        // HTTP 429（没有业务码的）：按 fork 的短限流口径 —— 该账号休息 60 秒再试
+        val cooldown = if (status == 429) RATE_LIMIT_REST_MS else 0L
+        return UpstreamError(kind, message, code = biz, accountCooldownMs = cooldown, exactCooldown = cooldown > 0)
+    }
+
+    /** 取响应信封里的业务码（`status.code` / `code` / `error.code`），没有回 0。 */
+    private fun bizCodeOf(body: String): Long {
+        if (body.isEmpty()) return 0L
+        val o = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return 0L
+        return o.objOrNull("status")?.longOrNull("code")
+            ?: o.longOrNull("code")
+            ?: o.objOrNull("error")?.longOrNull("code")
+            ?: 0L
     }
 
     // ------------------------------------------------------------------ 凭证刷新
@@ -844,12 +920,33 @@ class RaccoonProvider(
     )
 
     /** 对话请求头。web 通道需要伪装成官方桌面客户端。 */
+    /** 供单测断言请求头形状（内部用）。 */
+    internal fun chatHeadersForTest(token: String, orgCode: String): Map<String, String> =
+        chatHeaders(Credential(token, "", 0L, "", "", orgCode))
+
     private fun chatHeaders(credential: Credential): Map<String, String> = buildMap {
+        // 对齐「小浣熊桌面客户端 1.3.0 内置 agent（openai-python 2.8.0）」的请求头形状：
+        // 上游按这套头判定「是否官方客户端」，「检测到异常调用或非官方客户端访问」的限制码
+        // 200109 正是靠这些头判断的（nircikt/magpie-raccoon anti-throttle fork 的审计结论）。
         put("Accept", "text/event-stream, application/json")
         put("Content-Type", "application/json")
         put("Authorization", "Bearer ${credential.accessToken}")
-        put("User-Agent", CLIENT_UA)
+        put("User-Agent", "AsyncOpenAI/Python $OPENAI_PYTHON_VERSION")
         put("Accept-Language", "zh-Hans")
+        put("X-Stainless-Lang", "python")
+        put("X-Stainless-Package-Version", OPENAI_PYTHON_VERSION)
+        put("X-Stainless-OS", "Windows")
+        put("X-Stainless-Arch", "x64")
+        put("X-Stainless-Runtime", "CPython")
+        put("X-Stainless-Runtime-Version", CPYTHON_VERSION)
+        put("X-Stainless-Async", "async:asyncio")
+        put("x-stainless-retry-count", "0")
+        put("x-stainless-read-timeout", "1200.0")
+        put("x-client-name", CLIENT_PACKAGE)
+        put("x-client-platform", CLIENT_PLATFORM_FULL)
+        put("x-client-version", CLIENT_APP_VERSION)
+        put("x-client-channel", "official")
+        put("x-client-os-version", CLIENT_OS_VERSION)
         if (credential.orgCode.isNotEmpty()) put("X-Org-Code", credential.orgCode)
     }
 
@@ -907,6 +1004,22 @@ class RaccoonProvider(
     private fun envelopeData(body: String): JsonObject? {
         val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return null
         return obj.objOrNull("data")
+    }
+
+    /** 从输入流读一行（最多 [max] 字节），失败返回 null。按字节收集再 UTF-8 解码（中文消息不乱码）。 */
+    private fun readLineUpTo(stream: java.io.InputStream, max: Int): String? = try {
+        val buf = java.io.ByteArrayOutputStream()
+        var n = 0
+        while (n < max) {
+            val b = stream.read()
+            if (b < 0) break
+            if (b == '\n'.code) break
+            buf.write(b)
+            n++
+        }
+        String(buf.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+    } catch (_: Exception) {
+        null
     }
 
     private fun extractMessage(body: String): String {
@@ -989,6 +1102,27 @@ class RaccoonProvider(
         const val CLIENT_PLATFORM = "desktop-windows"
 
         const val CLIENT_VERSION = "v1.0.38"
+
+        // ---- 对话请求的「官方桌面客户端」指纹（对齐 anti-throttle fork 的实测值）----
+        /** 桌面客户端版本：上游按它判「是否官方/过时头」，过时头会触发 200109。 */
+        const val CLIENT_APP_VERSION = "v1.3.0"
+        /** 桌面客户端 npm 包名（x-client-name）。 */
+        const val CLIENT_PACKAGE = "@raccoon/office-desktop"
+        /** 客户端平台全名（x-client-platform）：desktop-<os>-<arch>。 */
+        const val CLIENT_PLATFORM_FULL = "desktop-windows-x64"
+        /** 客户端系统版本（x-client-os-version）。 */
+        const val CLIENT_OS_VERSION = "10.0.26100"
+        /** 内置 agent 的 openai-python 版本（User-Agent / X-Stainless-*）。 */
+        const val OPENAI_PYTHON_VERSION = "2.8.0"
+        /** 内置 python 版本（X-Stainless-Runtime-Version）。 */
+        const val CPYTHON_VERSION = "3.12.13"
+
+        /** 短限流（200113）默认休息秒数；与 fork 的 RACCOON_RATE_LIMIT_REST_S=60 一致。 */
+        const val RATE_LIMIT_REST_MS = 60_000L
+        /** 账号限制（200109）默认冻结毫秒：fork 用 4 小时（14400s）。 */
+        const val ACCOUNT_RESTRICT_MS = 4 * 60 * 60 * 1000L
+        /** 无业务码的泛化风控措辞（"异常调用"/"暂时受限"）默认 TTL：4 小时。 */
+        const val GENERIC_RESTRICT_MS = 4 * 60 * 60 * 1000L
 
         /** 积分明细一次拉取的条数（官方客户端用 20）。 */
         const val POINTS_BILLS_LIMIT = 20

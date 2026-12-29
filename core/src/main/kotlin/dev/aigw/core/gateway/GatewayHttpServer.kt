@@ -844,14 +844,19 @@ class GatewayHttpServer(
                         gateHandle.release()
                         break
                     }
-                    // 账号级风控（Marvis 4100404）：一枚 qimei36 只能给一个账号用（一码一号），
-                    // 该号被拦不影响别的号 → 只暂停这个账号并按 10/20/40/80/120 分钟退避，本轮换号继续。
+                    // 账号级冷却：
+                    //   • 精确时长（小浣熊 200113 短限流 60s / 200109 账号限制 4h）：按给的毫秒停，不爬阶梯；
+                    //   • 其余（Marvis 4100404 等）：走 riskPause 的 10/20/40/80/120 分钟阶梯退避。
                     if (failure.accountCooldownMs > 0) {
                         val pauseKey = "${currentRoute.providerId}/${account.uid}"
-                        val pauseMs = engine.riskPauseOf().recordHit(pauseKey)
+                        val pauseMs = if (failure.exactCooldown) {
+                            engine.riskPauseOf().recordExact(pauseKey, failure.accountCooldownMs)
+                        } else {
+                            engine.riskPauseOf().recordHit(pauseKey)
+                        }
                         val waitMin = (pauseMs + 59_999) / 60_000
-                        log("上游风控（$pauseKey）：该账号暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${failure.message}")
-                        providerLastError = "账号被上游风控（4100404），暂停约 $waitMin 分钟后自动恢复：${failure.message}"
+                        log("账号冷却（$pauseKey）：暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${failure.message}")
+                        providerLastError = failure.message.ifEmpty { "账号被上游限制，暂停约 $waitMin 分钟" }
                         gateHandle.release()
                         continue
                     }
@@ -889,13 +894,17 @@ class GatewayHttpServer(
                     }
                     call.close()
 
-                    // 账号级风控（Marvis 4100404）：一码一号，只暂停这个账号、本轮换号继续。
+                    // 账号级冷却（精确时长 / 风控阶梯），见流内分支同款说明。
                     if (error.accountCooldownMs > 0) {
                         val pauseKey = "${currentRoute.providerId}/${account.uid}"
-                        val pauseMs = engine.riskPauseOf().recordHit(pauseKey)
+                        val pauseMs = if (error.exactCooldown) {
+                            engine.riskPauseOf().recordExact(pauseKey, error.accountCooldownMs)
+                        } else {
+                            engine.riskPauseOf().recordHit(pauseKey)
+                        }
                         val waitMin = (pauseMs + 59_999) / 60_000
-                        log("上游风控（$pauseKey）：该账号暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${error.message}")
-                        providerLastError = "账号被上游风控（4100404），暂停约 $waitMin 分钟后自动恢复：${error.message}"
+                        log("账号冷却（$pauseKey）：暂停 ${pauseMs / 1000} 秒（约 $waitMin 分钟），本轮换号 —— ${error.message}")
+                        providerLastError = error.message.ifEmpty { "账号被上游限制，暂停约 $waitMin 分钟" }
                         lastHttpStatus = call.status
                         gateHandle.release()
                         continue

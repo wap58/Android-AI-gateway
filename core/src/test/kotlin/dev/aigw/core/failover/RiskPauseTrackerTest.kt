@@ -76,4 +76,16 @@ class RiskPauseTrackerTest {
         assertEquals(setOf("marvis/AAA"), snap.keys)
         assertEquals(10 * 60_000L, snap["marvis/AAA"])
     }
+
+    @Test
+    fun `recordExact 按精确时长暂停且不爬阶梯`() {
+        var now = 1_000_000L
+        val t = RiskPauseTracker(newStore()) { now }
+        assertEquals(60_000L, t.recordExact("raccoon/u1", 60_000L))
+        assertEquals(60_000L, t.remainingMs("raccoon/u1"))
+        // 同一账号再来一次精确 60s：仍是 60s 不是 20 分钟
+        assertEquals(60_000L, t.recordExact("raccoon/u1", 60_000L))
+        // 4 小时
+        assertEquals(4 * 3600_000L, t.recordExact("raccoon/u2", 4 * 3600_000L))
+    }
 }

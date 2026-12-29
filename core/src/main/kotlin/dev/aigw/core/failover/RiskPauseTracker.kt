@@ -67,6 +67,20 @@ class RiskPauseTracker(
         return until - now
     }
 
+    /**
+     * 精确时长暂停（不走阶梯）：小浣熊 200113 短限流 60 秒、200109 账号限制 4 小时这类，
+     * 上游直接告诉了要等多久，就别套 10/20/40/80/120 的阶梯。
+     * 返回剩余毫秒（= 本次设置的时长；取较大值不覆盖更长的暂停）。
+     */
+    fun recordExact(key: String, durationMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        val now = nowMillis()
+        val prev = store.read(keyUntil(key))?.toLongOrNull() ?: 0L
+        val until = maxOf(prev, now + durationMs)
+        store.write(keyUntil(key), until.toString())
+        return until - now
+    }
+
     /** 一次成功即清零（该账号的风控过去了）。 */
     fun clear(key: String) {
         store.delete(keyUntil(key))

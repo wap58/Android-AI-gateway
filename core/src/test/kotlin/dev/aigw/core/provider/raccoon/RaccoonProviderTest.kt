@@ -641,3 +641,54 @@ class RaccoonProviderTest {
         }
     }
 }
+
+// ------------------------------------------------------------------ 限流/风控业务码（2026-12-28 起）
+
+class RaccoonRateLimitTest {
+    @Test
+    fun `200113 短限流 → SOFT_RATE + 账号暂停 60 秒`() {
+        val e = RaccoonProvider().classify(429, """{"status":{"code":200113,"message":"短时间内使用量较高"}}""")
+        assertEquals(ErrorKind.SOFT_RATE, e.kind)
+        assertEquals(60_000L, e.accountCooldownMs)
+        assertTrue(e.message.contains("短时限流"))
+    }
+
+    @Test
+    fun `200109 账号被临时限制 → SOFT_RATE + 暂停 4 小时`() {
+        val e = RaccoonProvider().classify(429, """{"status":{"code":200109,"message":"检测到异常调用或非官方客户端访问"}}""")
+        assertEquals(ErrorKind.SOFT_RATE, e.kind)
+        assertEquals(4 * 60 * 60 * 1000L, e.accountCooldownMs)
+    }
+
+    @Test
+    fun `无码但文案是异常调用 → 同 200109 处理`() {
+        val e = RaccoonProvider().classify(400, """{"message":"检测到异常调用，暂时受限"}""")
+        assertEquals(ErrorKind.SOFT_RATE, e.kind)
+        assertTrue(e.accountCooldownMs > 0)
+    }
+
+    @Test
+    fun `HTTP 429 无业务码 → 也给 60 秒账号冷却`() {
+        val e = RaccoonProvider().classify(429, "")
+        assertEquals(ErrorKind.SOFT_RATE, e.kind)
+        assertEquals(60_000L, e.accountCooldownMs)
+    }
+
+    @Test
+    fun `200001 登录态过期 → SESSION_DEAD`() {
+        val e = RaccoonProvider().classify(400, """{"code":200001,"message":"token expired"}""")
+        assertEquals(ErrorKind.SESSION_DEAD, e.kind)
+    }
+
+    @Test
+    fun `对话请求头带官方桌面客户端指纹`() {
+        val h = RaccoonProvider().chatHeadersForTest("tok", "org")
+        assertEquals("AsyncOpenAI/Python 2.8.0", h["User-Agent"])
+        assertEquals("v1.3.0", h["x-client-version"])
+        assertEquals("@raccoon/office-desktop", h["x-client-name"])
+        assertEquals("desktop-windows-x64", h["x-client-platform"])
+        assertEquals("official", h["x-client-channel"])
+        assertEquals("CPython", h["X-Stainless-Runtime"])
+        assertEquals("2.8.0", h["X-Stainless-Package-Version"])
+    }
+}

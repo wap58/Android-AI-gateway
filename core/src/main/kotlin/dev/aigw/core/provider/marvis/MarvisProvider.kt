@@ -221,7 +221,11 @@ class MarvisProvider(
         val slot = MarvisConstants.canonical(requested)
 
         // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
-        val prepared = MarvisRequestNormalizer.prepare(root, slot)
+        val prepared0 = MarvisRequestNormalizer.prepare(root, slot)
+        // ① 发送前清洗（4100406 首行黑名单，2026-12-28 起）：命中 → 本地换成中性句 1，不撞 403
+        val sanitized = MarvisFirstLineGuard.sanitize(prepared0)
+        val prepared = sanitized ?: prepared0
+        if (sanitized != null) hooks.onLog("Marvis：system 首行命中上游黑名单，已本地替换为通用句")
 
         // 设备指纹：
         //   ① 选项 `freshQimei` 开 → 忽略固定值，每次随机 MAC 现申请一枚（一码一号的备用方案）；
@@ -234,9 +238,11 @@ class MarvisProvider(
         } ?: return FailedChatCall(503, "设备指纹（qimei36）申请失败：没有设备指纹就无法签出上游认可的 uskey")
 
         var refreshed = false
-        var bodyText = prepared.toString()
+        var workBody = prepared
+        var bodyText = workBody.toString()
         var attempt = 0
-        while (attempt < 3) {
+        var phase = 0
+        while (attempt < 6) {
             attempt++
             val headers = try {
                 auth.llmHeaders(cred, cred.accessToken, slot, qimei)
@@ -303,6 +309,34 @@ class MarvisProvider(
                     cred = updated
                     continue
                 }
+            }
+            // 403 4100406「非法请求」= 上游「客户端身份开场白」精确串拦截（2026-12-28 起）：
+            //   ② 换另一句中性句重试一次（与 ① 不同句）
+            //   ③ 还不行 → system 摘出来变成首条 user 消息再试一次
+            if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) && phase < 2) {
+                // 逐级尝试：② 换另一句中性句 → ③ system 降级成首条 user。某一级「不改就换下一级」。
+                var advanced = false
+                while (phase < 2 && !advanced) {
+                    phase++
+                    val next: JsonObject? = if (phase == 1) {
+                        val cur = MarvisFirstLineGuard.currentFirstLine(workBody)
+                        if (cur != MarvisFirstLineGuard.SANITIZE_TEXT && cur != MarvisFirstLineGuard.RETRY_TEXT) {
+                            MarvisFirstLineGuard.rewriteFirstLine(workBody, MarvisFirstLineGuard.RETRY_TEXT)
+                        } else null
+                    } else {
+                        MarvisFirstLineGuard.systemToUser(workBody)
+                    }
+                    if (next != null) {
+                        workBody = next
+                        bodyText = next.toString()
+                        advanced = true
+                        hooks.onLog(
+                            if (phase == 1) "Marvis 403 非法请求：已把 system 首行换成另一句中性句重试（fallback=retried）"
+                            else "Marvis 403 非法请求：已把 system 降级为首条 user 消息重试（fallback=retried_system_to_user）",
+                        )
+                    }
+                }
+                if (advanced) continue
             }
             return FailedChatCall(status, errText)
         }

@@ -43,4 +43,11 @@ data class UpstreamError(
      * 但换号是有效的 → 网关应把这个账号冷却一段时间并在本轮换别的号继续试。
      */
     val accountCooldownMs: Long = 0,
+    /**
+     * [accountCooldownMs] 是「精确时长」还是「风控退避阶梯」的标记。
+     *
+     * - `false`（默认，Marvis 4100404）：走 [RiskPauseTracker] 的 10/20/40/80/120 分钟阶梯退避；
+     * - `true`（小浣熊 200113/200109、普通 429）：就按给的毫秒数冷却（60 秒 / 4 小时），不爬阶梯。
+     */
+    val exactCooldown: Boolean = false,
 )
