@@ -118,7 +118,10 @@ class RaccoonProviderTest {
     fun `classify 状态码映射`() {
         val provider = RaccoonProvider()
         assertEquals(ErrorKind.SESSION_DEAD, provider.classify(401, "").kind)
-        assertEquals(ErrorKind.SESSION_DEAD, provider.classify(403, "").kind)
+        // 403 空体/HTML = 边缘防火墙或出口 IP 拦截（Agent2Providers 实测），冷却换号而**不是**登录过期
+        assertEquals(ErrorKind.SOFT_RATE, provider.classify(403, "").kind)
+        // 带业务码/JSON 的 403 仍是登录过期（认证失败）
+        assertEquals(ErrorKind.SESSION_DEAD, provider.classify(403, """{"code":200003,"message":"authorization_verify_error"}""").kind)
         assertEquals(ErrorKind.QUOTA, provider.classify(402, "").kind)
         assertEquals(ErrorKind.NOT_FOUND, provider.classify(404, "").kind)
         assertEquals(ErrorKind.SOFT_RATE, provider.classify(429, "").kind)

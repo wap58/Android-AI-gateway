@@ -692,6 +692,7 @@ class GatewayHttpServer(
 
             val tried = HashSet<String>()
             var attempt = 0
+            var cooldownWaits = 0
             var providerLastError = ""
             val maxAttempts = if (failoverCfg.enabled) failoverCfg.retry.maxAttempts else settings.maxRotate.coerceAtLeast(1)
 
@@ -715,7 +716,24 @@ class GatewayHttpServer(
                         log("选号：${currentRoute.providerId} 所有账号都在途，进入排队等并发许可（${picked.nickname.ifEmpty { picked.uid }}）")
                     }
                 }
-                if (picked == null) break
+                if (picked == null) {
+                    // ★ 短限流（小浣熊 200113 停 60 秒这类）时，唯一/全部账号都在冷却里：
+                    //   与其立刻把 503 丢给用户，短等一会儿（≤ 65s，最多等 2 次）再试一轮。
+                    //   长冷却（4 小时 / Marvis 阶梯）不等，直接如实报错。
+                    val pref = "${currentRoute.providerId}/"
+                    val paused = (engine.accountCooldownOf().snapshot() + engine.riskPauseOf().snapshot())
+                        .filterKeys { it.startsWith(pref) }
+                    val shortest = paused.values.minOrNull() ?: 0L
+                    if (paused.isNotEmpty() && shortest <= 65_000L && cooldownWaits < 2) {
+                        cooldownWaits++
+                        val waitMs = shortest.coerceAtMost(65_000L)
+                        log("${currentRoute.providerId} 全部账号冷却中，最短等待 ${waitMs / 1000}s 后重试（第 $cooldownWaits 次）")
+                        try { Thread.sleep(waitMs + 500L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                        tried.clear()
+                        continue
+                    }
+                    break
+                }
                 tried += picked.uid
 
                 // 上游并发闸门：在发起上游调用前取许可，会话结束后释放；取不到时本次换号重试不再尝试该账号
@@ -1043,16 +1061,22 @@ class GatewayHttpServer(
             // 原先一律写「无可用账号」，与括号里的「可用 N」自相矛盾，改为如实描述。
             val errDetail = when {
                 providerLastError.isNotEmpty() -> providerLastError
-                // 有号但全在风控冷却里：如实说「风控冷却，约 N 秒后再试」，不给一句「无可用账号」让人去查凭证
+                // 有号但全在冷却/暂停里：如实说「约 N 秒后恢复」，不给一句「无可用账号」让人去查凭证。
+                // ★ 必须把两处冷却表都算上：旧 accountCooldown（Marvis 用）与新 riskPause（4100404 / 200113 / 200114 用）。
+                //   之前只看 accountCooldown，暂停实际记在 riskPause → 快照为空 → 落到下面那句
+                //   「所有账号都在处理中（在途: 0）」误导用户（截图实测）。
                 summary.usable > 0 && run {
-                    val cooling = engine.accountCooldownOf().snapshot()
-                        .filterKeys { it.startsWith("${currentRoute.providerId}/") }
-                    cooling.isNotEmpty()
+                    val pref = "${currentRoute.providerId}/"
+                    (engine.accountCooldownOf().snapshot().keys + engine.riskPauseOf().snapshot().keys)
+                        .any { it.startsWith(pref) }
                 } -> {
-                    val cooling = engine.accountCooldownOf().snapshot()
-                        .filterKeys { it.startsWith("${currentRoute.providerId}/") }
-                    val waitSec = (cooling.values.maxOrNull() ?: 0L) / 1000
-                    "账号被上游风控冷却中（${cooling.size} 个，最长约 ${waitSec} 秒后自动恢复）"
+                    val pref = "${currentRoute.providerId}/"
+                    val cooling =
+                        engine.accountCooldownOf().snapshot().filterKeys { it.startsWith(pref) } +
+                            engine.riskPauseOf().snapshot().filterKeys { it.startsWith(pref) }
+                    val waitSec = ((cooling.values.maxOrNull() ?: 0L) + 999) / 1000
+                    val waitMin = ((waitSec + 59) / 60).coerceAtLeast(1)
+                    "账号被上游限流/风控暂停中（${cooling.size} 个，约 ${waitSec} 秒（${waitMin} 分钟）后自动恢复）"
                 }
                 summary.usable > 0 -> {
                     val busy = engine.pool.accounts(currentRoute.providerId)

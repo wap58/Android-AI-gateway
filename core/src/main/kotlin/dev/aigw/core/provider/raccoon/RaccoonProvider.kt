@@ -125,7 +125,7 @@ class RaccoonProvider(
         if (status == 404) {
             conn.disconnect()
             val fallback = try {
-                open("$host$PATH_CHAT_V1", body, chatHeaders(credential))
+                open("$host$PATH_CHAT_V1", body, chatHeaders(credential, body))
             } catch (e: Exception) {
                 return FailedChatCall(0, e.message ?: "连接失败")
             }
@@ -142,7 +142,7 @@ class RaccoonProvider(
 
     /** v2 优先，v2 不存在时回退 v1。 */
     private fun openChatConnection(credential: Credential, body: String): HttpURLConnection =
-        open("$host$PATH_CHAT", body, chatHeaders(credential))
+        open("$host$PATH_CHAT", body, chatHeaders(credential, body))
 
     private fun finishChat(
         conn: HttpURLConnection,
@@ -329,6 +329,15 @@ class RaccoonProvider(
                 message.ifEmpty { "小浣熊登录已过期，请重新登录" },
                 code = biz,
             )
+            // 200114：账号模型服务受限（Agent2Providers 2026-12-29 实测）——**不是登录过期**，
+            // 冷却该账号（300s 起，实测 1800s 封顶）并换号，不能把账号硬禁用掉。
+            200114L -> return UpstreamError(
+                ErrorKind.SOFT_RATE,
+                message.ifEmpty { "小浣熊账号模型服务受限（200114），非登录过期；该账号已暂停 5 分钟" },
+                code = biz,
+                accountCooldownMs = MODEL_SERVICE_DENIED_MS,
+                exactCooldown = true,
+            )
         }
         // 无业务码但文案里是风控限制（「异常调用」「暂时受限」）→ 同 200109
         if (message.contains("异常调用") || message.contains("暂时受限") || message.contains("非官方客户端")) {
@@ -342,6 +351,17 @@ class RaccoonProvider(
         }
         if (message.contains("积分余额不足") || message.contains("余额不足")) {
             return UpstreamError(ErrorKind.QUOTA, message, code = biz)
+        }
+        // 403 没有业务码、响应是空/HTML/无 message —— Agent2Providers 实测这是**边缘防火墙/出口 IP 拦截**，
+        // 不是登录过期（否则会把好账号硬禁用，双双 503「没有可用账号」）。冷却 60s 换号即可。
+        if (status == 403 && biz == 0L && (body.isBlank() || body.trimStart().startsWith("<"))) {
+            return UpstreamError(
+                ErrorKind.SOFT_RATE,
+                message.ifEmpty { "小浣熊出口 IP 或请求被防火墙拦截（403）；该账号暂停 60 秒" } + "；该账号暂停 60 秒",
+                code = biz,
+                accountCooldownMs = RATE_LIMIT_REST_MS,
+                exactCooldown = true,
+            )
         }
         val kind = when {
             status == 401 || status == 403 -> ErrorKind.SESSION_DEAD
@@ -924,7 +944,26 @@ class RaccoonProvider(
     internal fun chatHeadersForTest(token: String, orgCode: String): Map<String, String> =
         chatHeaders(Credential(token, "", 0L, "", "", orgCode))
 
-    private fun chatHeaders(credential: Credential): Map<String, String> = buildMap {
+    /**
+     * 会话/轮次关联头（对齐 ProviderPlugin/Agent2Providers 2026-12-29 的实现）：
+     * 上游按「同账号同会话的连续请求」判亲和，会话 id 稳定、轮次 id 每轮新 →
+     * 减少被看成「单账号乱序并发」而触发 429/200113 的概率。
+     * 取值：账号盐 + 账号身份 + 首条 user 文本（无则整 body）派生不透明 UUID。
+     */
+    private fun conversationHeaders(credential: Credential, body: String): Map<String, String> {
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return emptyMap()
+        val msgs = root.getAsJsonArray("messages") ?: return emptyMap()
+        val firstUser = msgs.firstOrNull {
+            it.isJsonObject && it.asJsonObject.get("role")?.takeIf { r -> r.isJsonPrimitive }?.asString == "user"
+        }?.toString() ?: body
+        val seed = "${credential.userId}|${credential.orgCode}|$firstUser"
+        val sessionId = java.util.UUID.nameUUIDFromBytes(("rc-session|$seed").toByteArray()).toString()
+        val turnId = java.util.UUID.nameUUIDFromBytes(("rc-turn|$sessionId|${msgs.size()}|${body.hashCode()}" ).toByteArray()).toString()
+        return mapOf("X-RACCOON-Session-ID" to sessionId, "X-RACCOON-Turn-ID" to turnId)
+    }
+
+    private fun chatHeaders(credential: Credential, body: String = ""): Map<String, String> = buildMap {
+        if (body.isNotEmpty()) putAll(conversationHeaders(credential, body))
         // 对齐「小浣熊桌面客户端 1.3.0 内置 agent（openai-python 2.8.0）」的请求头形状：
         // 上游按这套头判定「是否官方客户端」，「检测到异常调用或非官方客户端访问」的限制码
         // 200109 正是靠这些头判断的（nircikt/magpie-raccoon anti-throttle fork 的审计结论）。
@@ -1123,6 +1162,8 @@ class RaccoonProvider(
         const val ACCOUNT_RESTRICT_MS = 4 * 60 * 60 * 1000L
         /** 无业务码的泛化风控措辞（"异常调用"/"暂时受限"）默认 TTL：4 小时。 */
         const val GENERIC_RESTRICT_MS = 4 * 60 * 60 * 1000L
+        /** 200114 模型服务受限（Agent2Providers 实测：冷却 300s 起，1800s 封顶，换号即可）。 */
+        const val MODEL_SERVICE_DENIED_MS = 5 * 60 * 1000L
 
         /** 积分明细一次拉取的条数（官方客户端用 20）。 */
         const val POINTS_BILLS_LIMIT = 20
