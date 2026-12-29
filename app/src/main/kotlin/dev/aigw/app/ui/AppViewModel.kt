@@ -2152,7 +2152,7 @@ class AppViewModel(
         _state.value = _state.value.copy(updateCustomMirrors = cleaned)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { updateStore.setCustomMirrors(cleaned) }
-            notice(if (cleaned.isEmpty()) "已恢复内置镜像" else "已保存 ${cleaned.size} 个自定义镜像")
+            notice(if (cleaned.isEmpty()) "已清空镜像：直连 GitHub" else "已保存 ${cleaned.size} 个自定义镜像")
         }
     }
 

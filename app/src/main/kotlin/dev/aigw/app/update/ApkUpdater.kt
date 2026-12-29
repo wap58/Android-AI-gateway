@@ -35,32 +35,31 @@ object ApkUpdater {
     private const val SUBDIR = "TYD"
 
     /**
-     * GitHub 加速镜像（按优先级；运行时会并发测速后重排，这里只是兜底顺序）。
+     * **默认不再走镜像**：2026-12-29 起，默认直接用 GitHub 原始直链下载；
+     * 下面的 3 条只是「自定义镜像地址」里的预填模板（可改可删），不再作为内置默认生效。
      *
      * 2026-12-21 实测（沙箱网络，512KB Range）：
-     * ghproxy.kilvn.com 1.0s / gh.dpik.top 6.6s / gh-proxy.com 10.7s；
-     * 旧的 ghfast.top 与 ghproxy.net 已不可用（连接失败/超时）→ 换掉。
-     * 留多个是因为这类公益镜像随时可能下线，单点不可靠。
+     * ghproxy.kilvn.com 1.0s / gh.dpik.top 6.6s / gh-proxy.com 10.7s。
+     * 用户在更新页填了自定义镜像时才会用它们；留空 = 直连。
      */
-    private val MIRRORS = listOf(
+    private val MIRROR_TEMPLATE = listOf(
         "https://ghproxy.kilvn.com/",
         "https://gh.dpik.top/",
         "https://gh-proxy.com/",
     )
 
     /**
-     * 生效的镜像列表：用户自定义（更新页填写）非空时完全替换默认表；否则用内置。
+     * 生效的镜像列表：**只有用户自定义（更新页填写）才生效**；留空返回空表 = 直连 GitHub。
      *
      * 每次调用现读：用户在更新页改完立刻生效，不用重启。返回值都补上结尾 `/`。
      */
     fun mirrors(custom: List<String>): List<String> {
-        val cleaned = custom.map { it.trim() }.filter { it.isNotEmpty() }
+        return custom.map { it.trim() }.filter { it.isNotEmpty() }
             .map { if (it.endsWith("/")) it else "$it/" }
-        return cleaned.ifEmpty { MIRRORS }
     }
 
-    /** 内置默认镜像（给「恢复默认」按钮展示用）。 */
-    fun defaultMirrors(): List<String> = MIRRORS
+    /** 编辑弹窗里预填的镜像模板（可改可删；保存后才生效）。 */
+    fun mirrorTemplate(): List<String> = MIRROR_TEMPLATE
 
     /** 下载任务 id → 已注册的完成监听（用 id 区分，避免多任务串扰）。 */
     private var activeDownloadId = -1L
@@ -105,9 +104,10 @@ object ApkUpdater {
     }
 
     /**
-     * 按顺序尝试的下载地址列表：镜像在前、GitHub 直链兜底。
+     * 按顺序尝试的下载地址列表：**用户配置了自定义镜像时**镜像在前、GitHub 直链兜底；
+     * 没配置（默认）→ 只有 GitHub 直链。
      *
-     * 之所以把直链放最后：国内网络下它最慢，但镜像全挂时它仍是唯一能用的。
+     * 之所以把直链放最后：国内网络下它可能较慢，但镜像全挂时它仍是唯一能用的。
      */
     fun downloadCandidates(original: String, customMirrors: List<String> = emptyList()): List<String> {
         if (!original.startsWith("https://github.com/")) return listOf(original)
@@ -117,7 +117,7 @@ object ApkUpdater {
     /**
      * 并发测速后按「可用优先、速度快优先」重排下载地址。
      *
-     * 为什么要测速：MIRRORS 是固定顺序，但镜像的可用性和速度会随时间、网络、地区变化
+     * 为什么要测速：自定义镜像的顺序不代表速度，镜像的可用性和速度会随时间、网络、地区变化
      * （公益镜像尤其如此）。原来永远先试 gh-proxy.com，它今天慢或挂了用户就得白等一轮超时。
      *
      * 探测用 HTTP Range 只取文件头部 512KB，既避开整包流量又能真实反映带宽；
@@ -147,7 +147,7 @@ object ApkUpdater {
      */
     private fun probeSpeed(
         url: String,
-        mirrors: List<String> = MIRRORS,
+        mirrors: List<String> = emptyList(),
         probeBytes: Int = 512 * 1024,
         timeoutMs: Int = 8_000,
     ): Long {

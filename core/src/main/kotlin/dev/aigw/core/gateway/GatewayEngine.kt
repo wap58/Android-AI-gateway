@@ -2636,15 +2636,43 @@ class GatewayEngine(
     /**
      * 在指定供应商中选号；[region] 非空时只选属于该区域且处于可用状态的账号中余额最高者。
      */
-    fun pickAccount(providerId: String, exclude: Set<String> = emptySet(), region: String? = null): ProviderAccount? {
+    /**
+     * @param ignoreInFlight true = 不看在途数（允许选中已满载的号）。
+     *   用在「所有号都在途、选号拿不到号」的兜底：此时**不该直接 503**，
+     *   应让 [concurrencyGate] 的排队机制去等（queueTimeoutMs 内等一个许可），
+     *   否则并发数 > 账号数 × 单账号并发时，多出来的请求立刻 503「没有可用账号」。
+     */
+    fun pickAccount(
+        providerId: String,
+        exclude: Set<String> = emptySet(),
+        region: String? = null,
+        ignoreInFlight: Boolean = false,
+    ): ProviderAccount? {
         // 传在途数：选号时就把已满载的账号排除掉。否则会出现「选了个满载号 → 取许可失败 → 换号重试」
         // 的空转，多账号场景下表现为本该并行却在串行。
         val cfg = failoverSettings.concurrency
         val inFlight: (String) -> Int = { uid -> concurrencyGate.inFlightOf("$providerId/$uid") }
-        val maxPer = cfg.maxPerAccount
+        val maxPer = if (ignoreInFlight) Int.MAX_VALUE else cfg.maxPerAccount
         // 账号级风控（Marvis 4100404，一码一号）：暂停中的号跳过，让别的号顶上（不连坐）
         val cooled: (String) -> Boolean = { uid ->
             accountCooldown.isCooling(providerId, uid) || riskPause.isPaused("$providerId/$uid")
+        }
+        if (ignoreInFlight) {
+            // 兜底选号：在可用/未冷却/未排除的号里挑**在途最少**的那个（并列再按积分/优先级），
+            // 让闸门的排队把请求串到同一个号上，而不是在这里直接返回 null 造成假 503。
+            val statusByUid = pool.statuses(providerId).associateBy { it.uid }
+            val regionAware2 = if (region == null) null
+                else registry.get(providerId) as? dev.aigw.core.provider.RegionAwareSupport
+            return pool.accounts(providerId)
+                .filter { account -> account.uid !in exclude }
+                .filter { account -> !cooled(account.uid) }
+                .filter { account -> statusByUid[account.uid]?.usable == true }
+                .filter { account -> regionAware2 == null || regionAware2.regionOf(account) == region }
+                .sortedWith(
+                    compareBy<dev.aigw.core.provider.ProviderAccount> { inFlight(it.uid) }
+                        .thenByDescending { statusByUid[it.uid]?.credits ?: 0L },
+                )
+                .firstOrNull()
         }
         if (region == null) {
             // 冷却/暂停中的号直接并进 exclude（全部不可用时 pick 自然返回 null）

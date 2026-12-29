@@ -705,6 +705,16 @@ class GatewayHttpServer(
                         picked = engine.pickAccount(currentRoute.providerId, tried, currentRoute.region)
                     }
                 }
+                // ★ 可选号都被「在途已满」排除掉 ≠ 没有账号可用：交给并发闸门排队等许可，
+                //   不要直接 break 成 503「没有可用账号（总数 2，可用 2）」。
+                //   只在非排除、未冷却、可用的号确实存在时才这样做，否则仍应如实报错。
+                if (picked == null) {
+                    picked = engine.pickAccount(currentRoute.providerId, emptySet(), currentRoute.region, ignoreInFlight = true)
+                    if (picked != null) {
+                        tried.clear()
+                        log("选号：${currentRoute.providerId} 所有账号都在途，进入排队等并发许可（${picked.nickname.ifEmpty { picked.uid }}）")
+                    }
+                }
                 if (picked == null) break
                 tried += picked.uid
 
@@ -713,7 +723,7 @@ class GatewayHttpServer(
                 if (gateHandle != null) pendingGate = gateHandle
                 if (gateHandle == null) {
                     val waitedSecs = failoverCfg.concurrency.queueTimeoutMs / 1000.0
-                    providerLastError = "并发已达上限（单账号=${failoverCfg.concurrency.maxPerAccount}，全局=${failoverCfg.concurrency.maxGlobal}，等待 ${waitedSecs}s 超时）"
+                    providerLastError = "所有账号并发已满，排队 ${waitedSecs}s 仍未拿到并发许可（单账号并发=${failoverCfg.concurrency.maxPerAccount}，全局=${failoverCfg.concurrency.maxGlobal}）—— 同时并发发起的请求太多，稍后重试即可"
                     log("并发闸门拒入场（${currentRoute.providerId}/${picked.nickname.ifEmpty { picked.uid }}）：$providerLastError")
                     continue
                 }
@@ -1044,8 +1054,11 @@ class GatewayHttpServer(
                     val waitSec = (cooling.values.maxOrNull() ?: 0L) / 1000
                     "账号被上游风控冷却中（${cooling.size} 个，最长约 ${waitSec} 秒后自动恢复）"
                 }
-                summary.usable > 0 ->
-                    "本次未取到账号（总数: ${summary.total}，可用: ${summary.usable}，可能都在途/已试过）"
+                summary.usable > 0 -> {
+                    val busy = engine.pool.accounts(currentRoute.providerId)
+                        .count { engine.concurrencyGate.inFlightOf("${currentRoute.providerId}/${it.uid}") > 0 }
+                    "所有账号都在处理中（总数: ${summary.total}，可用: ${summary.usable}，在途: $busy）—— 并发请求过多，稍后重试即可"
+                }
                 else ->
                     "无可用账号（总数: ${summary.total}，可用: 0，停用: ${summary.disabled}）"
             }

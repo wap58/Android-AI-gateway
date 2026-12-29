@@ -178,9 +178,9 @@ fun UpdateScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit)
             val mirrors = state.updateCustomMirrors
             Text(
                 text = if (mirrors.isEmpty()) {
-                    "当前使用内置镜像（ghproxy.kilvn.com → gh.dpik.top → gh-proxy.com），下载前会并发测速挑最快的一条。"
+                    "默认直连 GitHub 下载（不走镜像）。需要加速时在下面添加自定义镜像地址。"
                 } else {
-                    "当前使用自定义镜像（${mirrors.size} 个）：下载前同样会测速排序。"
+                    "当前使用自定义镜像（${mirrors.size} 个）：下载前会并发测速排序，直链兜底。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -196,8 +196,8 @@ fun UpdateScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit)
             }
             ActionRow(
                 title = "自定义镜像地址",
-                subtitle = "镜像失效时不用等新版本，在这里直接换",
-                meta = "${mirrors.size} 个",
+                subtitle = "默认直连 GitHub；填了镜像才走镜像（内置 3 个模板可改）",
+                meta = if (mirrors.isEmpty()) "直连" else "${mirrors.size} 个",
             ) { showMirrorEditor = true }
         }
     }
@@ -229,7 +229,13 @@ private fun MirrorEditorDialog(
     onSave: (List<String>) -> Unit,
     onReset: () -> Unit,
 ) {
-    var text by remember { mutableStateOf(current.joinToString("\n")) }
+    // 自定义为空（= 默认直连）时，弹窗预填内置模板方便一键启用；不改直接「保存」等于走模板镜像
+    var text by remember {
+        mutableStateOf(
+            if (current.isEmpty()) dev.aigw.app.update.ApkUpdater.mirrorTemplate().joinToString("\n")
+            else current.joinToString("\n"),
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("自定义下载镜像") },
@@ -243,8 +249,8 @@ private fun MirrorEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    text = "每行一个镜像前缀，示例：\nhttps://ghproxy.kilvn.com/\nhttps://gh.dpik.top/\n" +
-                        "留空保存 = 恢复内置默认镜像。地址必须是 https://github.com/ 开头直链的代理前缀（末尾带 /）。",
+                    text = "每行一个镜像前缀，示例：\nhttps://ghproxy.kilvn.com/\nhttps://gh.dpik.top/\nhttps://gh-proxy.com/\n" +
+                        "留空保存 = 直连 GitHub（不走镜像）。地址必须是 https://github.com/ 开头直链的代理前缀（末尾带 /）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -257,11 +263,11 @@ private fun MirrorEditorDialog(
                         text.split('\n').map { it.trim() }.filter { it.isNotEmpty() },
                     )
                 },
-            ) { Text("保存") }
+            ) { onSave(text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }) }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onReset) { Text("恢复默认") }
+                TextButton(onClick = onReset) { Text("清空（直连）") }
                 TextButton(onClick = onDismiss) { Text("取消") }
             }
         },
