@@ -263,7 +263,7 @@ private fun MirrorEditorDialog(
                         text.split('\n').map { it.trim() }.filter { it.isNotEmpty() },
                     )
                 },
-            ) { onSave(text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }) }
+            ) { Text("保存") }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

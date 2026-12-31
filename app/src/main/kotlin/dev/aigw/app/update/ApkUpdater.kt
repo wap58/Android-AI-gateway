@@ -273,6 +273,11 @@ object ApkUpdater {
         var removed = 0
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
         val active = activeDownloadId
+        // ★ 必须用「文件名」比，不能比 URI（2026-12-31 用户报的 bug）。
+        //   keepUri 是 content:// 形式（getUriForDownloadedFile 给的，形如 content://downloads/all_downloads/149），
+        //   而 COLUMN_LOCAL_URI 是 file:// 形式、MediaStore 的 DATA 是 /storage/... 路径——
+        //   三种形式永远不相等 → 刚下载完那个包被当成「旧包」删掉 → 系统安装器报「解析程序包时出现问题」。
+        val keepName = keepApkName(dm, active, keepUri)
         // 1) DownloadManager 记录：成功的旧条目 remove（系统会把文件一起删）
         if (dm != null) {
             val query = DownloadManager.Query()
@@ -289,8 +294,7 @@ object ApkUpdater {
                         if (status != DownloadManager.STATUS_SUCCESSFUL) continue
                         val path = Uri.parse(local).path.orEmpty()
                         if (!isTyDUpdateApk(path)) continue
-                        if (keepUri != null && local == keepUri.toString()) continue
-                        if (keepUri != null && path == Uri.parse(keepUri.toString()).path) continue
+                        if (keepName.isNotEmpty() && baseNameOf(path) == keepName) continue
                         if (runCatching { dm.remove(id) }.getOrDefault(0) > 0) removed++
                     }
                 }
@@ -317,13 +321,39 @@ object ApkUpdater {
                     val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else ""
                     if (id < 0) continue
                     if (!isTyDUpdateApk(data.ifEmpty { name })) continue
-                    if (keepUri != null && data == Uri.parse(keepUri.toString()).path) continue
+                    if (keepName.isNotEmpty() && (name == keepName || baseNameOf(data) == keepName)) continue
                     val uri = ContentUris.withAppendedId(collection, id)
                     if (runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)) removed++
                 }
             }
         }
         return removed
+    }
+
+    /** 路径/URI 的末段文件名。 */
+    private fun baseNameOf(path: String): String = path.replace('\\', '/').substringAfterLast('/')
+
+    /**
+     * 本次要保留的那个 APK 的**文件名**（不含目录）。
+     *
+     * 从 DownloadManager 的 active 记录取（COLUMN_LOCAL_URI 的末段）；
+     * 取不到就退回 [keepUri] 末段（若它以 .apk 结尾，说明给的是文件名）。
+     * 都拿不到返回空串（那就不做「按名保留」，仍受 `id == active` 保护）。
+     */
+    private fun keepApkName(dm: DownloadManager?, activeId: Long, keepUri: Uri?): String {
+        if (dm != null && activeId >= 0) {
+            val fromDm = runCatching {
+                dm.query(DownloadManager.Query().setFilterById(activeId))?.use { c ->
+                    if (!c.moveToFirst()) return@use ""
+                    val idx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                    if (idx < 0) return@use ""
+                    baseNameOf(Uri.parse(c.getString(idx).orEmpty()).path.orEmpty())
+                }.orEmpty()
+            }.getOrDefault("")
+            if (fromDm.isNotEmpty()) return fromDm
+        }
+        val fromUri = keepUri?.lastPathSegment.orEmpty()
+        return if (fromUri.endsWith(".apk", ignoreCase = true)) fromUri else ""
     }
 
     /** 是不是 `Download/TYD` 下的天元鼎更新包（只看路径/文件名，不碰别的文件）。 */
