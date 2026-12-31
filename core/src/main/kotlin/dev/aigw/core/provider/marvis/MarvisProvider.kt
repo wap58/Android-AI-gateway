@@ -9,6 +9,7 @@ import dev.aigw.core.provider.ChatCall
 import dev.aigw.core.provider.CreditInfo
 import dev.aigw.core.provider.ErrorKind
 import dev.aigw.core.provider.FailedChatCall
+import dev.aigw.core.provider.LineTransformStream
 import dev.aigw.core.provider.OpenAiSseAggregator
 import dev.aigw.core.provider.Provider
 import dev.aigw.core.provider.ProviderAccount
@@ -54,6 +55,20 @@ class MarvisProvider(
      * 统计「除本账号外还有几个账号在用这枚官方 qimei36」。>0 时拒绝保存（一码一号防共用）。
      */
     private val otherQimeiOwners: (qimei36: String, uid: String) -> Int = { _, _ -> 0 },
+    /**
+     * 工具全量打包开关（选项 `toolsPack`，默认开）。
+     *
+     * 上游 2026-12-31 起 tools≥3 → 403；2027-01-01 起部分账号 tools 非空就 403，
+     * 唯一放行「只有一个名为 invoke_mcp_tool 的工具」。打包 = 全部工具塞进那个别名。
+     */
+    private val toolsPackProvider: () -> Boolean = { true },
+    /**
+     * 发送前把 system 折成首条 user 消息（选项 `systemToUser`，默认开）。
+     * 上游 2026-12-28 起拒绝任何非空 system（403 4100406）。
+     */
+    private val systemToUserProvider: () -> Boolean = { true },
+    /** 403 兜底：改用官方 Marvis system 模板（选项 `officialSystem`，默认关；会覆盖调用方人格）。 */
+    private val officialSystemProvider: () -> Boolean = { false },
 ) : Provider, WebLoginSupport {
 
     override val id: String = MarvisConstants.ID
@@ -221,11 +236,34 @@ class MarvisProvider(
         val slot = MarvisConstants.canonical(requested)
 
         // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
-        val prepared0 = MarvisRequestNormalizer.prepare(root, slot)
+        var prepared0 = MarvisRequestNormalizer.prepare(root, slot)
+        // ★ 2026-12-31 / 2027-01-01 上游两轮收紧（try2223/magpie-marvis-2api 0.5.14 / 0.5.15）：
+        //   tools 数量 ≥3 → 403 4100406；随后部分账号「tools 非空就 403」，
+        //   唯一放行的是「只有一个工具且名为 invoke_mcp_tool」→ 全量打包进唯一别名。
+        var toolsPacked = false
+        if (toolsPackProvider() && prepared0.has("tools")) {
+            val tools = prepared0.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
+            val packed = MarvisToolPack.packTools(tools)
+            if (packed.packed) {
+                val copy = JsonObject()
+                prepared0.entrySet().forEach { (k, v) -> copy.add(k, if (k == "tools") packed.tools else v) }
+                prepared0 = copy
+                toolsPacked = MarvisToolPack.repackHistory(prepared0, packed.packedNames)
+                hooks.onLog("Marvis：tools 已全量打包进 invoke_mcp_tool（${packed.packedNames.size} 个工具）")
+            }
+        }
         // ① 发送前清洗（4100406 首行黑名单，2026-12-28 起）：命中 → 本地换成中性句 1，不撞 403
         val sanitized = MarvisFirstLineGuard.sanitize(prepared0)
-        val prepared = sanitized ?: prepared0
+        var prepared = sanitized ?: prepared0
         if (sanitized != null) hooks.onLog("Marvis：system 首行命中上游黑名单，已本地替换为通用句")
+        // ★ 0.5.12：上游 12-28 起对非空 system 直接 403 → 发送前就把 system 折成首条 user（默认开）
+        if (systemToUserProvider()) {
+            MarvisFirstLineGuard.systemToUser(prepared)?.let {
+                prepared = it
+                hooks.onLog("Marvis：system 已折成首条 user 消息（system_to_user）")
+            }
+        }
+        @Suppress("UNUSED_VARIABLE") val packedFlag = toolsPacked
 
         // 设备指纹：
         //   ① 选项 `freshQimei` 开 → 忽略固定值，每次随机 MAC 现申请一枚（一码一号的备用方案）；
@@ -242,6 +280,7 @@ class MarvisProvider(
         var bodyText = workBody.toString()
         var attempt = 0
         var phase = 0
+        var officialTried = false
         while (attempt < 6) {
             attempt++
             val headers = try {
@@ -273,6 +312,21 @@ class MarvisProvider(
                 if (contentType.contains("event-stream", ignoreCase = true)) {
                     if (streaming) {
                         val tracked = HttpSupport.tracked(conn.inputStream)
+                        if (toolsPackProvider()) {
+                            // 流式拆包：别名 tool_call 攒齐后拆回原工具名（其余行原样）
+                            val unpacker = MarvisToolUnpacker()
+                            val transformed = LineTransformStream(
+                                source = tracked,
+                                transform = { line ->
+                                    if (line.startsWith("data:")) unpacker.handle(line) else listOf(line + "\n")
+                                },
+                                onFinish = { unpacker.finish() },
+                            )
+                            return StreamingChatCall(status, transformed) {
+                                runCatching { transformed.close() }
+                                HttpSupport.streamingCloser(conn, tracked)()
+                            }
+                        }
                         return StreamingChatCall(status, tracked, HttpSupport.streamingCloser(conn, tracked))
                     }
                     val aggregated = runCatching { OpenAiSseAggregator.aggregate(conn.inputStream, slot) }.getOrDefault("")
@@ -280,7 +334,7 @@ class MarvisProvider(
                     if (aggregated.isBlank() || OpenAiSseAggregator.isEmptyCompletion(aggregated)) {
                         return StreamFailureChatCall(status, UpstreamError(ErrorKind.SERVER, "上游返回了空回复"))
                     }
-                    return AggregatedChatCall(status, aggregated)
+                    return AggregatedChatCall(status, if (toolsPackProvider()) unpackAggregated(aggregated) else aggregated)
                 }
                 val (text, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.inputStream) }
                     .getOrDefault("" to false)
@@ -288,13 +342,14 @@ class MarvisProvider(
                 if (text.isBlank()) {
                     return StreamFailureChatCall(status, UpstreamError(ErrorKind.SERVER, "上游返回了空回复"))
                 }
+                val unpackedText = if (toolsPackProvider()) unpackAggregated(text) else text
                 if (streaming) {
                     return StreamingChatCall(
                         status,
-                        OpenAiSseAggregator.completionAsSse(text).byteInputStream(Charsets.UTF_8),
+                        OpenAiSseAggregator.completionAsSse(unpackedText).byteInputStream(Charsets.UTF_8),
                     ) { conn.disconnect() }
                 }
-                return AggregatedChatCall(status, text)
+                return AggregatedChatCall(status, unpackedText)
             }
             val (errText, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.errorStream) }
                 .getOrDefault("" to false)
@@ -313,6 +368,19 @@ class MarvisProvider(
             // 403 4100406「非法请求」= 上游「客户端身份开场白」精确串拦截（2026-12-28 起）：
             //   ② 换另一句中性句重试一次（与 ① 不同句）
             //   ③ 还不行 → system 摘出来变成首条 user 消息再试一次
+            // ★ 0.5.13：折叠后仍 403 → 用「官方 Marvis system 模板（前 3529 字逐字原文）」重试一次
+            if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) &&
+                phase >= 2 && !officialTried && officialSystemProvider()
+            ) {
+                officialTried = true
+                val withOfficial = MarvisOfficialSystem.apply(workBody)
+                if (withOfficial != null) {
+                    workBody = withOfficial
+                    bodyText = withOfficial.toString()
+                    hooks.onLog("Marvis 403：已改用官方 system 模板重试（official_system_fallback）")
+                    continue
+                }
+            }
             if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) && phase < 2) {
                 // 逐级尝试：② 换另一句中性句 → ③ system 降级成首条 user。某一级「不改就换下一级」。
                 var advanced = false
@@ -388,6 +456,12 @@ class MarvisProvider(
         val next = rotateDevice(account.secret) ?: return ProviderActionResult.failure("凭证无法解析")
         hooks.onAccountUpdated(account.copy(secret = next))
         return ProviderActionResult.success("已更换设备指纹（第 ${MarvisAccount.parse(next)?.epoch} 台设备），请重试对话")
+    }
+
+    /** 非流式响应里的别名 tool_call 拆回原工具名。 */
+    internal fun unpackAggregated(text: String): String {
+        val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull() ?: return text
+        return if (MarvisToolPack.unpackJson(obj)) obj.toString() else text
     }
 
     override fun classify(status: Int, body: String): UpstreamError {

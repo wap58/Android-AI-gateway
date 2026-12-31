@@ -39,6 +39,7 @@ object AgnesConstants {
      * 上游 `/v1/models` 会返回 9 个，但**只有一个能真正对话**：
      * ```
      * agnes-3.0-flash        ✓ 对话（免费层可用）
+     * agnes-3.1-flash        ✓ 对话（2027-01-01 上新，Agent 模型；灰度）/ 已加白名单
      * agnes-2.5-flash        ✗ 即将下架，不再保留
      * agnes-2.5-pro(-alpha/-beta)  ✗ 付费，免费层用不了
      * agnes-image-2.1/2.5-flash    ✗ 文生图，走别的接口
@@ -47,7 +48,7 @@ object AgnesConstants {
      * 文生图/视频不是 `/chat/completions` 能调的，pro 系要付费，
      * 所以实时拉取后按这份白名单过滤，界面上只暴露能用的。
      */
-    val ALLOWED_MODELS = setOf("agnes-3.0-flash")
+    val ALLOWED_MODELS = setOf("agnes-3.0-flash", "agnes-3.1-flash")
 
     /** 内置兜底清单（拉取失败时用）。 */
     val MODELS = ALLOWED_MODELS.toList()

@@ -55,6 +55,8 @@ object MarvisUi : ProviderUi {
 
     /** 设置里的 option 键：每请求新 qimei36（备选方案；"1" 开，默认 0）。 */
     private const val OPTION_FRESH_QIMEI = "freshQimei"
+    private const val OPTION_TOOLS_PACK = "toolsPack"
+    private const val OPTION_SYSTEM_TO_USER = "systemToUser"
 
     @Composable
     override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
@@ -88,6 +90,65 @@ object MarvisUi : ProviderUi {
                                 options = settings.options + (OPTION_FRESH_QIMEI to if (on) "1" else "0"),
                             ),
                         )
+                    },
+                )
+            }
+        }
+        // 2026-12-31 / 2027-01-01 上游两轮收紧（try2223/magpie-marvis-2api 0.5.14/0.5.15）
+        val toolsPackOn = settings.options[OPTION_TOOLS_PACK] != "0"
+        val sysToUserOn = settings.options[OPTION_SYSTEM_TO_USER] != "0"
+        SectionCard(enterIndex = 2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "工具打包（toolsPack）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (toolsPackOn)
+                            "已开启（默认）：全部工具打包进唯一的 invoke_mcp_tool（上游 12-31 起 tools 多了就 403，部分账号 tools 非空即 403）"
+                        else "已关闭：原样发送 tools 列表",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = toolsPackOn,
+                    onCheckedChange = { on ->
+                        onUpdate(settings.copy(options = settings.options + (OPTION_TOOLS_PACK to if (on) "1" else "0")))
+                    },
+                )
+            }
+        }
+        SectionCard(enterIndex = 3) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "system 折成 user（systemToUser）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (sysToUserOn)
+                            "已开启（默认）：发送前把 system 折成首条 user 消息（上游 12-28 起拒绝任何非空 system）"
+                        else "已关闭：保留 system 原样发送",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = sysToUserOn,
+                    onCheckedChange = { on ->
+                        onUpdate(settings.copy(options = settings.options + (OPTION_SYSTEM_TO_USER to if (on) "1" else "0")))
                     },
                 )
             }

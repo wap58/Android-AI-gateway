@@ -50,7 +50,11 @@ class CodeBuddyCnHeaderTest {
      */
     @Test
     fun `CN chat 头集合对齐工作版模块`() {
-        val provider = CodeBuddyProvider(region = { CodeBuddyProvider.REGION_CN })
+        // 显式钉住 workbuddy 身份（默认已改成 vscode，见 CodeBuddyIdentityTest）
+        val provider = CodeBuddyProvider(
+            region = { CodeBuddyProvider.REGION_CN },
+            identityProvider = { CodeBuddyProvider.IDENTITY_WORKBUDDY },
+        )
         val credCls = Class.forName("dev.aigw.core.provider.codebuddy.CodeBuddyProvider\$Credential")
         val ctor = credCls.declaredConstructors.first().apply { isAccessible = true }
         val cred = ctor.newInstance(

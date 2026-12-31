@@ -64,10 +64,13 @@ object CodeBuddyUi : ProviderUi {
 
     /** 设置里的 option 键：对话反代开关（"1" 开 / 其它值或缺失 = 关）。默认关。 */
     const val OPTION_CHAT_ENABLED = "chatEnabled"
+    /** 设置里的 option 键：出站身份（仅国内版）：workbuddy / vscode / cli。 */
+    const val OPTION_IDENTITY = "identity"
 
     @Composable
     override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
         val chatOn = settings.options[OPTION_CHAT_ENABLED] == "1"
+        val identity = settings.options[OPTION_IDENTITY] ?: CodeBuddyProvider.IDENTITY_WORKBUDDY
         SectionCard(enterIndex = 1) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -97,6 +100,29 @@ object CodeBuddyUi : ProviderUi {
                         )
                     },
                 )
+            }
+        }
+        SectionCard(enterIndex = 2) {
+            Text(
+                text = "出站身份（仅国内版）",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "三种身份头族不同，上游按客户端画像判。社区实测只有 vscode 身份没被批量 12153 吊销。改完重开对话即生效。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip("WorkBuddy", identity == CodeBuddyProvider.IDENTITY_WORKBUDDY) {
+                    onUpdate(settings.copy(options = settings.options + (OPTION_IDENTITY to CodeBuddyProvider.IDENTITY_WORKBUDDY)))
+                }
+                ChoiceChip("VSCode", identity == CodeBuddyProvider.IDENTITY_VSCODE) {
+                    onUpdate(settings.copy(options = settings.options + (OPTION_IDENTITY to CodeBuddyProvider.IDENTITY_VSCODE)))
+                }
+                ChoiceChip("CLI", identity == CodeBuddyProvider.IDENTITY_CLI) {
+                    onUpdate(settings.copy(options = settings.options + (OPTION_IDENTITY to CodeBuddyProvider.IDENTITY_CLI)))
+                }
             }
         }
     }

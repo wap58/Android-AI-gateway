@@ -62,7 +62,31 @@ class CodeBuddyProvider(
      * 签到、任务、额度查询这些**不走对话**的能力照常可用。
      */
     private val chatEnabledProvider: () -> Boolean = { false },
+    /**
+     * 出站身份（仅国内版生效）：`vscode`（默认）/ `workbuddy` / `cli`。
+     *
+     * 2026-12-31 社区实测（niyouqianma/workbuddy2api-hub #199/#301/#305）：
+     * 三种身份头族不同，上游按「客户端画像」判；**vscode 身份未被批量吊销**。
+     * 2027-01-01 用户实测：选 VSCode 后对话不再掉线 → 改为默认（未设置过的人直接用 vscode）。
+     */
+    private val identityProvider: () -> String = { IDENTITY_VSCODE },
 ) : Provider, DeviceCodeSupport, dev.aigw.core.provider.RegionAwareSupport {
+
+    /** 当前出站身份（归一化）；未知值回退到默认身份（vscode，实测不掉线的那套）。 */
+    private fun identityOf(): String = when (identityProvider().trim().lowercase()) {
+        IDENTITY_WORKBUDDY -> IDENTITY_WORKBUDDY
+        IDENTITY_CLI -> IDENTITY_CLI
+        else -> IDENTITY_VSCODE
+    }
+
+    private fun isVscodeCn(credential: Credential?): Boolean =
+        regionOf(credential) == REGION_CN && identityOf() == IDENTITY_VSCODE
+
+    private fun isCliCn(credential: Credential?): Boolean =
+        regionOf(credential) == REGION_CN && identityOf() == IDENTITY_CLI
+
+    /** 这几种 CN 身份的 chat 请求体要 gzip（官方 VSCode 扩展 / CLI 都开 RequestBodyGzip）。 */
+    private fun usesGzipBody(credential: Credential?): Boolean = isVscodeCn(credential) || isCliCn(credential)
 
     override val id: String = ID
     override val displayName: String = "WorkBuddy"
@@ -167,7 +191,7 @@ class CodeBuddyProvider(
             }
             return try {
                 val (status, text) = postJson(
-                    "${chatBase(credential)}$PATH_TOKEN_REFRESH",
+                    "${apiBase(credential)}$PATH_TOKEN_REFRESH",
                     credential,
                     "{}",
                     refreshHeaders(credential),
@@ -201,7 +225,20 @@ class CodeBuddyProvider(
         restoreNames: Map<String, String>,
     ): ChatCall {
         val conn = try {
-            open("${chatBase(credential)}$PATH_CHAT", credential, prepared, chatHeaders(credential, prepared))
+            if (usesGzipBody(credential)) {
+                // VSCode / CLI 身份：请求体 gzip（官方都开 RequestBodyGzip），头里带 Content-Encoding: gzip
+                val headers = chatHeaders(credential, prepared) + mapOf("Content-Type" to "application/json")
+                val gz = gzipUtf8(prepared)
+                HttpSupport.openBytes(
+                    url = "${chatBase(credential)}$PATH_CHAT",
+                    method = "POST",
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = READ_TIMEOUT_MS,
+                    bytes = gz,
+                ) { c -> headers.forEach { (k, v) -> c.setRequestProperty(k, v) } }
+            } else {
+                open("${chatBase(credential)}$PATH_CHAT", credential, prepared, chatHeaders(credential, prepared))
+            }
         } catch (e: Exception) {
             return FailedChatCall(0, e.message ?: "连接失败")
         }
@@ -401,7 +438,7 @@ class CodeBuddyProvider(
      */
     private fun growth(account: ProviderAccount): ProviderActionResult {
         val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
-        val base = "${chatBase(credential)}$PATH_GROWTH"
+        val base = "${apiBase(credential)}$PATH_GROWTH"
         val headers = billingHeaders(credential)
         val parts = ArrayList<String>()
 
@@ -454,7 +491,7 @@ class CodeBuddyProvider(
             return null
         }
         return runCatching {
-            val base = chatBase(credential)
+            val base = apiBase(credential)
             val headers = billingHeaders(credential)
             val reporter = CodeBuddyActiveReport(
                 uid = uid,
@@ -508,7 +545,7 @@ class CodeBuddyProvider(
      */
     private fun runAutoTasks(credential: Credential, parts: MutableList<String>) {
         runCatching {
-            val bill = chatBase(credential)
+            val bill = apiBase(credential)
             // 三种客户端形态各有各的域与头：
             //   cli     → chatBase + BillingHeaders（对话上报、领养）
             //   desktop → chatBase + 桌面指纹头（需电脑端类任务）
@@ -572,7 +609,7 @@ class CodeBuddyProvider(
     /** 直接取任务数组（内部用，失败返回 null）。 */
     private fun fetchTasks(credential: Credential): List<dev.aigw.core.provider.ProviderTask>? = runCatching {
         val (status, body) = getJson(
-            "${chatBase(credential)}$PATH_GROWTH/tasks",
+            "${apiBase(credential)}$PATH_GROWTH/tasks",
             billingHeaders(credential),
         )
         if (status !in 200..299) return@runCatching null
@@ -612,7 +649,7 @@ class CodeBuddyProvider(
         headers: Map<String, String>,
         parts: MutableList<String>,
     ) {
-        val billingRoot = chatBase(credential)
+        val billingRoot = apiBase(credential)
         for ((path, label) in listOf(
             "/billing/meter/claim-gift" to "新手礼包",
             "/billing/meter/claim-compensation" to "补偿",
@@ -640,7 +677,7 @@ class CodeBuddyProvider(
         force: Boolean = false,
     ): Boolean {
         var ok = false
-        val root = chatBase(credential)
+        val root = apiBase(credential)
         val uid = credential.uid
         // 日防抖：门槛（chat_5）未达时，当天不再反复重试。
         // 反代 `stepAdopt` 同款语义——每次 growth 都回 403 只会白白拉高请求频率。
@@ -658,9 +695,9 @@ class CodeBuddyProvider(
             } ?: false
             if (adopted) { ok = true; return@runCatching }
 
-            val agree = "${chatBase(credential)}/activity/growth/buddy/agreement"
+            val agree = "${apiBase(credential)}/activity/growth/buddy/agreement"
             runCatching { postJson(agree, credential, """{"agree":true}""", headers) }
-            val first = "${chatBase(credential)}/activity/growth/buddy/first"
+            val first = "${apiBase(credential)}/activity/growth/buddy/first"
             val (status, body) = postJson(first, credential, "{}", headers)
             if (status in 200..299) {
                 val credit = jsonOf(body)?.firstNumber("credit", "reward_credit")
@@ -697,7 +734,7 @@ class CodeBuddyProvider(
      */
     private fun makeupStreak(credential: Credential, parts: MutableList<String>) {
         runCatching {
-            val root = chatBase(credential)
+            val root = apiBase(credential)
             val headers = billingHeaders(credential)
 
             val (ss, sb) = getJson("$root/activity/growth/streak", headers)
@@ -782,7 +819,7 @@ class CodeBuddyProvider(
         parts: MutableList<String>,
     ) {
         runCatching {
-            val root = chatBase(credential)
+            val root = apiBase(credential)
             val (status, body) = getJson("$root/activity/growth/streak", headers)
             if (status !in 200..299) return@runCatching
             val obj = jsonOf(body) ?: return@runCatching
@@ -806,7 +843,7 @@ class CodeBuddyProvider(
         parts: MutableList<String>,
     ) {
         runCatching {
-            val root = chatBase(credential)
+            val root = apiBase(credential)
             val (status, body) = getJson("$root/activity/growth/lottery/summary", headers)
             if (status !in 200..299) return@runCatching
             val chances = jsonOf(body)?.firstNumber("chances", "chance", "count") ?: return@runCatching
@@ -835,7 +872,7 @@ class CodeBuddyProvider(
         parts: MutableList<String>,
     ) {
         runCatching {
-            val root = chatBase(credential)
+            val root = apiBase(credential)
             val (status, body) = getJson("$root/portal/activity/school/tasks", headers)
             if (status !in 200..299) return@runCatching
             val obj = jsonOf(body) ?: return@runCatching
@@ -1024,7 +1061,7 @@ class CodeBuddyProvider(
             for (taskCode in claimable) {
                 runCatching {
                     // 注意路径：/tasks/{code}/claim（不带 /v2 前缀，响应里是 data.credit）
-                    val url = "${chatBase(credential)}$PATH_GROWTH/tasks/$taskCode/claim"
+                    val url = "${apiBase(credential)}$PATH_GROWTH/tasks/$taskCode/claim"
                     val (status, body) = postJson(url, credential, "{}", headers)
                     if (status !in 200..299) return@runCatching
                     val envelope = jsonOf(body)
@@ -1192,7 +1229,7 @@ class CodeBuddyProvider(
             //     1. 桌面   /v2/activity/growth/tasks        （基础任务）
             //     2. 小程序 /v2/activity/growth/tasks + X-Client-Platform: miniprogram
             //     3. 等级族 /activity/growth/tasks           （**没有 /v2 前缀**，first_chat 等）
-            val base = chatBase(credential)
+            val base = apiBase(credential)
             val url = "$base$PATH_GROWTH/tasks"
             val defaultResp = getJson(url, billingHeaders(credential))
             val mpResp = getJson(url, taskListHeaders(credential))
@@ -1392,7 +1429,7 @@ class CodeBuddyProvider(
             if (again != null && nowSeconds - again < KEEPALIVE_INTERVAL_SECONDS) return null
             return try {
                 val (status, text) = postJson(
-                    "${chatBase(credential)}$PATH_TOKEN_REFRESH",
+                    "${apiBase(credential)}$PATH_TOKEN_REFRESH",
                     credential,
                     "{}",
                     refreshHeaders(credential),
@@ -1450,7 +1487,7 @@ class CodeBuddyProvider(
                 //   （见 open() 默认值），传 null 会变成 GET /v2/plugin/auth/token/refresh →
                 //   上游回「404 page not found」（Go 风格），刷新永远失败、账号只能重登。
                 val (status, text) = postJson(
-                    "${chatBase(credential)}$PATH_TOKEN_REFRESH",
+                    "${apiBase(credential)}$PATH_TOKEN_REFRESH",
                     credential,
                     "{}",
                     refreshHeaders(credential),
@@ -1630,7 +1667,7 @@ class CodeBuddyProvider(
 
     private fun fetchModels(credential: Credential): List<ProviderModel> {
         val ep = endpoint(credential)
-        val host = ep.chatBase
+        val host = ep.modelsBase.ifEmpty { ep.chatBase }
         val path = ep.modelsPath
         val (status, text) = try {
             // 目录响应带内嵌图标，可能上百 KB：允许 gzip（平台自己带上并透明解压）
@@ -1795,6 +1832,110 @@ class CodeBuddyProvider(
             put("X-Domain", credential.domain)
         }
         put("X-Product", "SaaS")
+        if (isVscodeCn(credential)) {
+            // —— VSCode 扩展身份（对标 workbuddy2api-hub 的 PRODUCT_VSCODE 分支）——
+            // 2026-12-31 社区实测：三种身份里只有 vscode 未被批量 12153 吊销。
+            // 官方 VSCode 扩展 5.1.46889733：UA=VSCode/<宿主版本> CodeBuddy/<扩展版本>，
+            // b3 四段带 parent，无 traceparent，X-Request-ID == X-Conversation-Request-ID，
+            // 会话 id 每请求新生成 32hex；请求体 gzip（Content-Encoding: gzip）。
+            val convId = randomHex32()
+            val convReqId = randomHex32()
+            val msgId = randomHex32()
+            val trace = randomHex32()
+            val span = randomHex16()
+            val parent = randomHex16()
+            put("User-Agent", VSCODE_UA)
+            put("X-IDE-Type", "VSCode")
+            put("X-IDE-Name", "VSCode")
+            put("X-IDE-Version", VSCODE_IDE_VERSION)
+            put("X-Product-Version", VSCODE_PRODUCT_VERSION)
+            put("X-Env-ID", "production")
+            put("X-Agent-Intent", "craft")
+            put("X-Agent-Type", "main")
+            put("X-Request-Trace-Id", uuid4())
+            put("X-Conversation-ID", convId)
+            put("X-Conversation-Request-ID", convReqId)
+            put("X-Conversation-Message-ID", msgId)
+            put("X-Request-ID", convReqId)
+            put("X-Trace-ID", trace)
+            put("X-B3-TraceId", trace)
+            put("X-B3-SpanId", span)
+            put("X-B3-ParentSpanId", parent)
+            put("X-B3-Sampled", "1")
+            put("b3", "$trace-$span-1-$parent")
+            put("X-CodeBuddy-Request", "1")
+            put("Accept-Language", "zh-CN")
+            // X-Domain 用 vscode 的 www.workbuddy.cn（hub: _ENDPOINTS[("cn", VSCODE)]）
+            put("X-Domain", "www.workbuddy.cn")
+            put("Origin", "https://www.workbuddy.cn")
+            put("Referer", "https://www.workbuddy.cn/")
+            // Content-Encoding / X-Model-ID 只属于「带请求体的 chat POST」——
+            // modelsHeaders 复用本函数发 GET，不能带上这两类（没有 body 的 gzip 是非法请求）。
+            if (body != null) {
+                put("Content-Encoding", "gzip")
+                val modelName = runCatching {
+                    JsonParser.parseString(body).asJsonObject.get("model")?.asString.orEmpty()
+                }.getOrDefault("")
+                if (modelName.isNotEmpty()) {
+                    put("X-Model-ID", modelName)
+                    val nowMs = nowMillis().toString()
+                    put("monitor_promptPrepareStartTime", nowMs)
+                    put("monitor_httpSendTime", nowMs)
+                }
+            }
+            // 非企业号：没有真实设备令牌就发官方失败态占位（hub: token || error 二选一）
+            if (credential.enterpriseId.isEmpty()) {
+                put("X-Device-Token-Error", DEVICE_TOKEN_ERROR_SDK)
+            }
+            return@buildMap
+        }
+        if (isCliCn(credential)) {
+            // —— CodeBuddy CLI 2.192.0 身份（hub: PRODUCT_CLI 分支）——
+            val convId = randomHex32()
+            val convReqId = randomHex32()
+            val msgId = randomHex32()
+            val trace = randomHex32()
+            val span = randomHex16()
+            val parent = randomHex16()
+            put("User-Agent", CLI_UA)
+            put("X-IDE-Type", "CLI")
+            put("X-IDE-Name", "CLI")
+            put("X-IDE-Version", CLI_IDE_VERSION)
+            put("X-Agent-Intent", "craft")
+            put("X-Agent-Purpose", "conversation")
+            put("X-Agent-Runtime", "other")
+            put("X-Agent-Core", "agent-cli")
+            put("X-Agent-Type", "main")
+            put("X-Private-Data", if (credential.enterpriseId.isNotEmpty()) "true" else "false")
+            put("X-Domain", "www.codebuddy.cn")
+            put("Origin", "https://www.codebuddy.cn")
+            put("Referer", "https://www.codebuddy.cn/")
+            put("X-CodeBuddy-Request", "1")
+            put("Accept-Language", "zh-CN")
+            put("X-Conversation-ID", convId)
+            put("X-Conversation-Request-ID", convReqId)
+            put("X-Conversation-Message-ID", msgId)
+            put("X-Request-ID", msgId)
+            put("X-Root-Request-ID", convReqId)
+            put("X-Trace-ID", trace)
+            put("X-B3-TraceId", trace)
+            put("X-B3-SpanId", span)
+            put("X-B3-ParentSpanId", parent)
+            put("X-B3-Sampled", "1")
+            put("b3", "$trace-$span-1-$parent")
+            put("traceparent", "00-$trace-$span-01")
+            // 官方 CLI 的 OpenAI Node SDK 7.39.0 指纹头
+            put("x-stainless-lang", "js")
+            put("x-stainless-package-version", CLI_SDK_VERSION)
+            put("x-stainless-os", "Linux")
+            put("x-stainless-arch", "x64")
+            put("x-stainless-runtime", "node")
+            put("x-stainless-runtime-version", CLI_NODE_VERSION)
+            put("x-stainless-retry-count", "0")
+            put("x-stainless-timeout", "1200")
+            if (body != null) put("Content-Encoding", "gzip")
+            return@buildMap
+        }
         if (cn) {
             // —— 以下为工作版 buddy2api（v2.6.6，本机模块）CN chat 指纹 ——
             // B3 追踪头族：X-Request-ID 与 X-B3-TraceId 同值（模块 fingerprint.go commonHeaders）
@@ -1867,6 +2008,18 @@ class CodeBuddyProvider(
      * 模型目录请求头：同 [chatHeaders]，再叠加该区域的附加头（国际版要 `X-Agent-Type: main`）。
      */
     private fun modelsHeaders(credential: Credential): Map<String, String> = buildMap {
+        if (isVscodeCn(credential) || isCliCn(credential)) {
+            // 目录请求不走 chat 头族：对齐 hub 的 remote_config_headers（轻量 Web 头）。
+            // 带上 chat 那套 X-IDE-* / B3 / Content-Encoding 反而可能被判非法（GET 无 body 不能 gzip）。
+            put("Accept", "application/json, text/plain, */*")
+            put("X-Requested-With", "XMLHttpRequest")
+            put("User-Agent", WB_CLIENT_UA)
+            put("Origin", "https://www.codebuddy.cn")
+            put("Referer", "https://www.codebuddy.cn/")
+            put("Authorization", "Bearer ${credential.accessToken}")
+            if (credential.uid.isNotEmpty()) put("X-User-Id", credential.uid)
+            return@buildMap
+        }
         putAll(chatHeaders(credential))
         putAll(endpoint(credential).extraHeaders)
     }
@@ -1924,7 +2077,9 @@ class CodeBuddyProvider(
         put("Authorization", "Bearer ${credential.accessToken}")
         put("Accept", "application/json")
         put("Content-Type", "application/json")
+        val vsc = isVscodeCn(credential)
         if (!cn) put("X-Requested-With", "XMLHttpRequest")
+        // 与 hub 的 billing 头一致：UA 不随产品身份变（它用固定的 billing_ua）
         put("User-Agent", if (cn) WB_CLIENT_UA else CLIENT_UA)
         val origin = originFor(credential)
         if (!cn) {
@@ -1938,7 +2093,8 @@ class CodeBuddyProvider(
             put("X-Tenant-Id", credential.enterpriseId)
         }
         if (cn) {
-            put("X-Domain", credential.domain.ifEmpty { "www.codebuddy.cn" })
+            // vscode 身份的 X-Domain 对齐 hub：www.workbuddy.cn
+            put("X-Domain", if (vsc) "www.workbuddy.cn" else credential.domain.ifEmpty { "www.codebuddy.cn" })
         } else if (credential.domain.isNotEmpty()) {
             put("X-Domain", credential.domain)
         }
@@ -2018,9 +2174,20 @@ class CodeBuddyProvider(
     override fun regions(): List<String> = listOf(REGION_CN, REGION_GLOBAL)
 
     /** 该凭证的区域端点；所有按区域分叉的 host / 路径 / 头都从这里取。 */
-    private fun endpoint(credential: Credential?): Endpoint = endpointOf(regionOf(credential))
+    private fun endpoint(credential: Credential?): Endpoint {
+        val region = regionOf(credential)
+        if (region == REGION_CN && identityOf() == IDENTITY_VSCODE) return CN_VSCODE_ENDPOINT
+        if (region == REGION_CN && identityOf() == IDENTITY_CLI) return CN_CLI_ENDPOINT
+        return endpointOf(region)
+    }
 
     private fun chatBase(credential: Credential?): String = endpoint(credential).chatBase
+
+    /** 非对话接口（refresh / growth / 任务）的 base：vscode 身份下仍是 copilot.tencent.com。 */
+    private fun apiBase(credential: Credential?): String {
+        val ep = endpoint(credential)
+        return ep.apiBase.ifEmpty { ep.chatBase }
+    }
 
     private fun billingBase(credential: Credential?): String = endpoint(credential).billingBase
 
@@ -2206,6 +2373,13 @@ class CodeBuddyProvider(
             val origin: String,
             val modelsPath: String,
             val extraHeaders: Map<String, String> = emptyMap(),
+            /** 目录请求的 host；空则同 [chatBase]。vscode 身份：目录仍走 copilot.tencent.com。 */
+            val modelsBase: String = "",
+            /**
+             * 非对话类接口（refresh / growth / 任务）的 host；空则同 [chatBase]。
+             * vscode 身份下 chat 走 www.workbuddy.cn，但这些仍按 hub 口径打 copilot.tencent.com。
+             */
+            val apiBase: String = "",
         )
 
         internal val CN_ENDPOINT = Endpoint(
@@ -2214,6 +2388,34 @@ class CodeBuddyProvider(
             billingBase = "https://www.codebuddy.cn",
             origin = "https://www.codebuddy.cn",
             modelsPath = PATH_MODELS_CN,
+        )
+
+        /**
+         * 国内版 · VSCode 插件身份端点（2026-12-31，对齐 workbuddy2api-hub 的 `_ENDPOINTS[("cn", vscode)]`）：
+         * 对话/目录走 `www.workbuddy.cn`，X-Domain 也是 `www.workbuddy.cn`。
+         * 计费（签到/额度/任务）仍留在 codebuddy.cn，与 hub 的 billing_upstream 一致。
+         */
+        internal val CN_VSCODE_ENDPOINT = Endpoint(
+            label = "国内版(VSCode)",
+            chatBase = "https://www.workbuddy.cn",
+            billingBase = "https://www.codebuddy.cn",
+            origin = "https://www.workbuddy.cn",
+            modelsPath = PATH_MODELS_GLOBAL,
+            // 目录仍打 copilot.tencent.com（hub 的 remote_config_headers 用 cfg["chat_upstream"]，与身份无关）
+            modelsBase = "https://copilot.tencent.com",
+            apiBase = "https://copilot.tencent.com",
+        )
+
+        /**
+         * 国内版 · CLI 身份端点（hub: _ENDPOINTS[("cn", PRODUCT_CLI)]）：
+         * 对话 copilot.tencent.com，X-Domain www.codebuddy.cn，目录 /v3/config。
+         */
+        internal val CN_CLI_ENDPOINT = Endpoint(
+            label = "国内版(CLI)",
+            chatBase = "https://copilot.tencent.com",
+            billingBase = "https://www.codebuddy.cn",
+            origin = "https://www.codebuddy.cn",
+            modelsPath = PATH_MODELS_GLOBAL,
         )
 
         internal val GLOBAL_ENDPOINT = Endpoint(
@@ -2230,6 +2432,25 @@ class CodeBuddyProvider(
             if (region == REGION_GLOBAL) GLOBAL_ENDPOINT else CN_ENDPOINT
 
         const val CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+
+        // ---- 出站身份（仅 CN） ----
+        const val IDENTITY_WORKBUDDY = "workbuddy"
+        const val IDENTITY_VSCODE = "vscode"
+        const val IDENTITY_CLI = "cli"
+
+        // VSCode 官方扩展 5.1.46889733（Open VSX Tencent-Cloud.coding-copilot 解包）：
+        // UA = VSCode/<宿主版本> CodeBuddy/<扩展版本>；宿主版本取扩展从 vscode.env 读到的值。
+        const val VSCODE_IDE_VERSION = "1.151.1"
+        const val VSCODE_PRODUCT_VERSION = "5.1.46889733"
+        const val VSCODE_UA = "VSCode/$VSCODE_IDE_VERSION CodeBuddy/$VSCODE_PRODUCT_VERSION"
+        /** 官方 VSCode 扩展非企业号在 token 为空时的失败态占位头值。 */
+        const val DEVICE_TOKEN_ERROR_SDK = "sdk_not_initialized"
+
+        // 官方 CodeBuddy CLI 2.192.0（npm @tencent-ai/codebuddy-code 解包），配 OpenAI Node SDK 7.39.0
+        const val CLI_IDE_VERSION = "2.192.0"
+        const val CLI_UA = "CLI/$CLI_IDE_VERSION CodeBuddy/$CLI_IDE_VERSION"
+        const val CLI_SDK_VERSION = "7.39.0"
+        const val CLI_NODE_VERSION = "v22.21.1"
         /** 国内版：工作版 buddy2api 模块的 UA 形状（WorkBuddy 5.5.6 / CLI 2.137.1）。 */
         const val WB_APP_VERSION = "5.5.6"
         const val WB_CLI_VERSION = "2.137.1"
@@ -2614,4 +2835,12 @@ private fun describeBody(body: String): String {
     val message = obj?.firstString("msg", "message", "desc", "error") ?: ""
     if (message.isNotEmpty()) return "：$message"
     return "：${body.trim().take(160)}"
+}
+
+
+/** UTF-8 文本 → gzip 字节（VSCode 身份的 chat 请求体用；官方扩展 RequestBodyGzip=true）。 */
+internal fun gzipUtf8(text: String): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    java.util.zip.GZIPOutputStream(out).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+    return out.toByteArray()
 }
