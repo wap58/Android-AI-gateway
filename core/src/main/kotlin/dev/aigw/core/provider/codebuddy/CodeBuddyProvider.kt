@@ -54,6 +54,14 @@ class CodeBuddyProvider(
     private val region: () -> String = { REGION_CN },
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val hooks: dev.aigw.core.provider.ProviderHooks = dev.aigw.core.provider.ProviderHooks(),
+    /**
+     * 对话开关（默认关）：由供应商设置的 option `chatEnabled` 提供。
+     *
+     * 2026-12-31 用户要求：国内版的对话目前一对话就被上游 401 吊销（图灵盾风控），
+     * 与其让模型列表里挂着「一选就掉号」的模型，不如先关掉对话；
+     * 签到、任务、额度查询这些**不走对话**的能力照常可用。
+     */
+    private val chatEnabledProvider: () -> Boolean = { false },
 ) : Provider, DeviceCodeSupport, dev.aigw.core.provider.RegionAwareSupport {
 
     override val id: String = ID
@@ -61,6 +69,8 @@ class CodeBuddyProvider(
     override val authKind: AuthKind = AuthKind.DEVICE_CODE
     override val capabilities: Set<ProviderCapability> =
         setOf(ProviderCapability.CREDIT_REFRESH, ProviderCapability.CHECKIN, ProviderCapability.TASKS)
+
+    override fun chatEnabled(): Boolean = chatEnabledProvider()
 
     // ------------------------------------------------------------------ 模型
 
@@ -119,7 +129,13 @@ class CodeBuddyProvider(
         val streaming = isStreaming(openAiBody)
         val model = resolveModel(requestedModel(openAiBody))
         val request = prepareCodeBuddyRequest(openAiBody)
-        val prepared = request.body
+        // 国内版：补 prompt_cache_key（按账号隔离）→ 前缀缓存命中（模块实测 0 → ~7808 tok）
+        // 同时它就是 X-Conversation-ID 的派生源
+        val prepared = if (regionOf(credential) == REGION_CN) {
+            injectCodeBuddyCacheKey(request.body, credential.uid)
+        } else {
+            request.body
+        }
         // 工具名被改写过时，响应里的调用名要还原（空表 = 直接透传）
         val restoreNames = request.toolNameRestore
 
@@ -139,6 +155,16 @@ class CodeBuddyProvider(
         val nowSeconds = nowMillis() / 1000
         val uid = account.uid
         synchronized(refreshLock) {
+            // ★ 并发单飞复用：同一账号并发请求同时撞 401 时，先到的那条已经用旧 refresh token
+            //   换出新凭证（上游 refresh token 旋转，旧值随即作废）。后到的若再拿旧值去刷新，
+            //   必被上游回 12153 → 账号被硬禁用。缓存里已有更新且未过期的凭证就直接用。
+            val cached = lastRefreshed[uid]
+            if (cached != null && cached.accessToken.isNotEmpty() &&
+                cached.accessToken != credential.accessToken &&
+                (cached.expiresAt <= 0 || cached.expiresAt > nowSeconds)
+            ) {
+                return cached
+            }
             return try {
                 val (status, text) = postJson(
                     "${chatBase(credential)}$PATH_TOKEN_REFRESH",
@@ -1731,19 +1757,28 @@ class CodeBuddyProvider(
         }
     }
 
+    /**
+     * 通用头。
+     *
+     * 国内版（cn）对齐「工作版 buddy2api 模块」（EchoPing07/Buddy-2API-Go 的定制版，
+     * 5.5.6 桌面 UA + codebuddy.cn Origin + X-B3 头族）——它在本机手机上实测可用；
+     * 不要换回 5.13.2 桌面 + 图灵盾那套（实测首条 200、第二条就 401 12153）。
+     */
     private fun commonHeaders(credential: Credential?): Map<String, String> {
         val origin = originFor(credential)
+        val cn = regionOf(credential) == REGION_CN
         return mapOf(
             "Content-Type" to "application/json",
             "Accept" to "application/json, text/plain, */*",
             "X-Requested-With" to "XMLHttpRequest",
             "Origin" to origin,
             "Referer" to "$origin/",
-            "User-Agent" to CLIENT_UA,
+            "User-Agent" to if (cn) WB_CLIENT_UA else CLIENT_UA,
         )
     }
 
     private fun chatHeaders(credential: Credential, body: String? = null): Map<String, String> = buildMap {
+        val cn = regionOf(credential) == REGION_CN
         putAll(commonHeaders(credential))
         put("Authorization", "Bearer ${credential.accessToken}")
         if (credential.uid.isNotEmpty()) put("X-User-Id", credential.uid)
@@ -1754,11 +1789,40 @@ class CodeBuddyProvider(
             put("X-Enterprise-Id", credential.enterpriseId)
             put("X-Tenant-Id", credential.enterpriseId)
         }
-        if (credential.domain.isNotEmpty()) put("X-Domain", credential.domain)
+        if (cn) {
+            put("X-Domain", credential.domain.ifEmpty { "www.codebuddy.cn" })
+        } else if (credential.domain.isNotEmpty()) {
+            put("X-Domain", credential.domain)
+        }
         put("X-Product", "SaaS")
-        // 官方 CLI 的会话 ID 头族（对话端点必需）：国际版缺 `X-Conversation-ID`
-        // 会直接 400「conversation id missing」。
-        if (body != null) putAll(conversationHeaders(body))
+        if (cn) {
+            // —— 以下为工作版 buddy2api（v2.6.6，本机模块）CN chat 指纹 ——
+            // B3 追踪头族：X-Request-ID 与 X-B3-TraceId 同值（模块 fingerprint.go commonHeaders）
+            val requestId = randomHex32()
+            val spanId = randomHex16()
+            put("X-Request-ID", requestId)
+            put("X-B3-TraceId", requestId)
+            put("X-B3-SpanId", spanId)
+            put("X-B3-Sampled", "1")
+            put("b3", "$requestId-$spanId-1-")
+            // WorkBuddy 客户端标识（5.5.6 / CLI 2.137.1）
+            put("X-IDE-Type", "WorkBuddy")
+            put("X-IDE-Name", "WorkBuddy")
+            put("X-IDE-Version", WB_APP_VERSION)
+            put("x-codebuddy-request", "1")
+            put("X-Agent-Intent", "craft")
+            // 内置 OpenAI SDK（stainless）指纹；Android 的 Go runtime.GOOS 落默认 Linux
+            put("x-stainless-arch", "x64")
+            put("x-stainless-lang", "js")
+            put("x-stainless-os", "Linux")
+            put("x-stainless-package-version", "5.10.1")
+            put("x-stainless-retry-count", "0")
+            put("x-stainless-runtime", "node")
+            put("x-stainless-runtime-version", "v22.13.1")
+            if (body != null) putAll(conversationHeaders(body, cn = true))
+        } else if (body != null) {
+            putAll(conversationHeaders(body))
+        }
     }
 
     /**
@@ -1771,11 +1835,20 @@ class CodeBuddyProvider(
      * - `X-Conversation-Request-ID` / `X-Conversation-Message-ID` / `X-Request-ID`
      *   每个请求都换新（官方 CLI 也是如此，参照实现用抓包验证过）。
      */
-    private fun conversationHeaders(body: String): Map<String, String> {
+    private fun conversationHeaders(body: String, cn: Boolean = false): Map<String, String> {
         val traceId = uuid4()
         // 派生不出会话指纹时**不能**改成随机：那会让每次请求落到不同缓存桶。
         // 退回一个固定 UUID（与官方 CLI 的「会话内稳定」语义一致）。
-        val conversationId = stableConversationId(body).ifEmpty { FALLBACK_CONVERSATION_ID }
+        val conversationId = if (cn) cnConversationId(body) else stableConversationId(body).ifEmpty { FALLBACK_CONVERSATION_ID }
+        if (cn) {
+            // CN 分支：会话头族已在 chatHeaders 里按模块口径放了 B3 追踪头，
+            // 这里只补三个会话 ID（模块用 uuidHex：无连字符 32 位）。
+            return mapOf(
+                "X-Conversation-ID" to conversationId,
+                "X-Conversation-Request-ID" to randomHex32(),
+                "X-Conversation-Message-ID" to randomHex32(),
+            )
+        }
         return mapOf(
             "X-Conversation-ID" to conversationId,
             "X-Conversation-Request-ID" to uuid4(),
@@ -1847,32 +1920,46 @@ class CodeBuddyProvider(
         billingHeaders(credential) + mapOf("X-Client-Platform" to "miniprogram")
 
     private fun billingHeaders(credential: Credential): Map<String, String> = buildMap {
+        val cn = regionOf(credential) == REGION_CN
         put("Authorization", "Bearer ${credential.accessToken}")
         put("Accept", "application/json")
         put("Content-Type", "application/json")
-        put("X-Requested-With", "XMLHttpRequest")
-        put("User-Agent", CLIENT_UA)
+        if (!cn) put("X-Requested-With", "XMLHttpRequest")
+        put("User-Agent", if (cn) WB_CLIENT_UA else CLIENT_UA)
         val origin = originFor(credential)
-        put("Origin", origin)
-        put("Referer", "$origin/")
+        if (!cn) {
+            put("Origin", origin)
+            put("Referer", "$origin/")
+        }
         put("X-Product", "SaaS")
         if (credential.uid.isNotEmpty()) put("X-User-Id", credential.uid)
         if (credential.enterpriseId.isNotEmpty()) {
             put("X-Enterprise-Id", credential.enterpriseId)
             put("X-Tenant-Id", credential.enterpriseId)
         }
-        if (credential.domain.isNotEmpty()) put("X-Domain", credential.domain)
+        if (cn) {
+            put("X-Domain", credential.domain.ifEmpty { "www.codebuddy.cn" })
+        } else if (credential.domain.isNotEmpty()) {
+            put("X-Domain", credential.domain)
+        }
     }
 
     /** refresh 是唯一允许携带 X-Refresh-Token 的端点。 */
     private fun refreshHeaders(credential: Credential): Map<String, String> = buildMap {
+        val cn = regionOf(credential) == REGION_CN
         putAll(commonHeaders(credential))
+        if (cn) {
+            put("Accept", "application/json")
+            put("Cache-Control", "no-cache")
+            put("Pragma", "no-cache")
+        }
         put("X-Refresh-Token", credential.refreshToken)
         if (credential.enterpriseId.isNotEmpty()) {
             put("X-Enterprise-Id", credential.enterpriseId)
             put("X-Tenant-Id", credential.enterpriseId)
         }
-        put("X-Auth-Refresh-Source", "workbuddy")
+        // 工作版模块（可用的那个）CN 用 plugin；国际版沿用原来的 workbuddy
+        put("X-Auth-Refresh-Source", if (cn) "plugin" else "workbuddy")
     }
 
     /**
@@ -2143,6 +2230,10 @@ class CodeBuddyProvider(
             if (region == REGION_GLOBAL) GLOBAL_ENDPOINT else CN_ENDPOINT
 
         const val CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+        /** 国内版：工作版 buddy2api 模块的 UA 形状（WorkBuddy 5.5.6 / CLI 2.137.1）。 */
+        const val WB_APP_VERSION = "5.5.6"
+        const val WB_CLI_VERSION = "2.137.1"
+        const val WB_CLIENT_UA = "WorkBuddy/$WB_APP_VERSION WorkBuddy/$WB_APP_VERSION CLI/$WB_CLI_VERSION"
 
         const val PATH_AUTH_STATE = "/v2/plugin/auth/state"
         const val PATH_AUTH_TOKEN = "/v2/plugin/auth/token"
@@ -2450,6 +2541,66 @@ internal fun JsonObject.firstNumber(vararg keys: String): Double? {
 
 /** 生成一个小写 UUIDv4（幂等键用，每次请求都要全新）。 */
 internal fun uuid4(): String = java.util.UUID.randomUUID().toString()
+
+/** 32 位无连字符随机 hex（工作版模块的 uuidHex 形态：X-Request-ID / X-Conversation-*）。 */
+internal fun randomHex32(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
+/** 16 位随机 hex（X-B3-SpanId）。 */
+internal fun randomHex16(): String = randomHex32().substring(0, 16)
+
+/**
+ * 国内版：按工作版 buddy2api 的算法从 `prompt_cache_key` 派生稳定的 `X-Conversation-ID`
+ * （`sha256("conv|" + key)` 前 16 字节，按 RFC 4122 v4 置位）。
+ *
+ * 没有 `prompt_cache_key` 时退回 [stableConversationId]（同样是会话稳定的）。
+ */
+internal fun cnConversationId(body: String): String {
+    val key = runCatching {
+        JsonParser.parseString(body).asJsonObject.get("prompt_cache_key")?.asString.orEmpty()
+    }.getOrDefault("").trim()
+    if (key.isEmpty()) return stableConversationId(body).ifEmpty { FALLBACK_CONVERSATION_ID }
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(("conv|" + key).toByteArray(Charsets.UTF_8))
+    val b = digest.copyOfRange(0, 16)
+    b[6] = ((b[6].toInt() and 0x0f) or 0x40).toByte()
+    b[8] = ((b[8].toInt() and 0x3f) or 0x80).toByte()
+    val hex = b.joinToString("") { "%02x".format(it) }
+    return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-" +
+        "${hex.substring(16, 20)}-${hex.substring(20, 32)}"
+}
+
+/**
+ * 国内版出站 body：补 `prompt_cache_key`（按账号隔离、同会话稳定）。
+ *
+ * 工作版 buddy2api 的键形：`b2a-<uid8>-<sha256(uid|conversation)[:8] hex>`。
+ * 上游前缀缓存按这个键分桶：同一段 8k 前缀带键命中 ~7808 tok、不带命中 0。
+ * 已带非空 `prompt_cache_key` 时原样保留（客户端自己知道复用哪个键）。
+ */
+internal fun injectCodeBuddyCacheKey(body: String, uid: String): String {
+    val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return body
+    val existing = obj.get("prompt_cache_key")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().trim()
+    if (existing.isNotEmpty()) return body
+    val conversation = conversationOfCodeBuddyBody(obj)
+    val uid8 = if (uid.length > 8) uid.substring(0, 8) else uid
+    val sum = java.security.MessageDigest.getInstance("SHA-256")
+        .digest((uid + "|" + conversation).toByteArray(Charsets.UTF_8))
+    val hex8 = sum.joinToString("") { "%02x".format(it) }.substring(0, 16)
+    obj.addProperty("prompt_cache_key", "b2a-${uid8.ifEmpty { "-" }}-$hex8")
+    return obj.toString()
+}
+
+/** 从 body 里找会话线索（显式 conversation_id 等；没有就空串）。 */
+private fun conversationOfCodeBuddyBody(obj: JsonObject): String {
+    val meta = obj.objOrNull("metadata")
+    for (key in listOf("conversation_id", "conversationId")) {
+        val v = meta?.get(key)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().trim()
+        if (v.isNotEmpty()) return v
+    }
+    for (key in listOf("conversation_id", "conversationId", "conversation")) {
+        val v = obj.get(key)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().trim()
+        if (v.isNotEmpty()) return v
+    }
+    return ""
+}
 
 /**
  * 把上游响应体整理成一句可读的补充说明。

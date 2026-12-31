@@ -159,7 +159,7 @@ class OpenAiSseTranslator(
                     JsonObject().apply {
                         add("error", JsonObject().apply {
                             addProperty("code", event.code)
-                            addProperty("message", event.message.ifEmpty { "上游流内错误" })
+                            addProperty("message", SoloStreamError(event.code, event.message).userMessage())
                             addProperty("type", kind)
                         })
                     },

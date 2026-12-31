@@ -52,6 +52,21 @@ object HttpSupport {
     ): HttpURLConnection = configure(url, method, connectTimeoutMs, readTimeoutMs, applyHeaders = applyHeaders)
         .apply { writeBody(this, body) }
 
+    /** 同上，但 body 是原始字节（图片二进制上传用；写 String 会把 PNG 当 UTF-8 编码毁掉）。 */
+    fun openBytes(
+        url: String,
+        method: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        bytes: ByteArray,
+        applyHeaders: (HttpURLConnection) -> Unit,
+    ): HttpURLConnection = configure(url, method, connectTimeoutMs, readTimeoutMs, applyHeaders = applyHeaders)
+        .apply {
+            doOutput = true
+            setFixedLengthStreamingMode(bytes.size)
+            outputStream.use { it.write(bytes) }
+        }
+
     /** 读取响应体（非 2xx 时自动落到 errorStream）。不关闭连接，由调用方决定生命周期。 */
     fun readBody(conn: HttpURLConnection, limit: Int = MAX_BODY_BYTES): String {
         val stream = try {

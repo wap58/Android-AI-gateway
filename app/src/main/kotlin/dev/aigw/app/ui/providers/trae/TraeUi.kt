@@ -17,6 +17,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon as MaterialIcon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -40,6 +41,7 @@ import dev.aigw.app.ui.SectionLabel
 import dev.aigw.app.ui.accountStatusText
 import dev.aigw.app.ui.providers.ProviderUi
 import dev.aigw.app.ui.providers.ProviderUiActions
+import dev.aigw.core.gateway.ProviderSettings
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.provider.ACTION_CHECKIN
 import dev.aigw.core.provider.trae.TraeRegion
@@ -52,6 +54,45 @@ object TraeUi : ProviderUi {
     override val managesOwnAccounts: Boolean get() = true
 
     override fun description(): String = "网页登录导入，走 SOLO 免费通道（国内/国际）"
+
+    /** 设置里的 option 键：对话反代开关（"0" 关 / 其它值或缺失 = 开）。默认开。 */
+    const val OPTION_CHAT_ENABLED = "chatEnabled"
+
+    @Composable
+    override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
+        val chatOn = settings.options[OPTION_CHAT_ENABLED] != "0"
+        SectionCard(enterIndex = 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "对话反代",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (chatOn) "已开启：模型列表会出现 Trae 模型，可发起对话（上游昨夜起开始端点风控，随时可能被拒；被拒时关掉这个开关即可）"
+                        else "已关闭：模型列表不出现 Trae 模型；额度查询与签到照常可用。上游风控收紧时可以先关掉",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = chatOn,
+                    onCheckedChange = { on ->
+                        onUpdate(
+                            settings.copy(
+                                options = settings.options + (OPTION_CHAT_ENABLED to if (on) "1" else "0"),
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
 
     @Composable
     override fun Icon(modifier: Modifier) {

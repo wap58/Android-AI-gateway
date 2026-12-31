@@ -17,6 +17,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,7 @@ import dev.aigw.app.ui.bouncyClick
 import dev.aigw.app.ui.accountStatusText
 import dev.aigw.app.ui.providers.ProviderUi
 import dev.aigw.app.ui.providers.ProviderUiActions
+import dev.aigw.core.gateway.ProviderSettings
 import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.provider.ProviderTask
 
@@ -59,6 +61,45 @@ object CodeBuddyUi : ProviderUi {
         get() = true
 
     override fun description() = "在浏览器中登录，走每日积分"
+
+    /** 设置里的 option 键：对话反代开关（"1" 开 / 其它值或缺失 = 关）。默认关。 */
+    const val OPTION_CHAT_ENABLED = "chatEnabled"
+
+    @Composable
+    override fun SettingsSection(settings: ProviderSettings, onUpdate: (ProviderSettings) -> Unit) {
+        val chatOn = settings.options[OPTION_CHAT_ENABLED] == "1"
+        SectionCard(enterIndex = 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "对话反代",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (chatOn) "已开启：模型列表会出现 WorkBuddy 模型，可发起对话（国内版对话目前会被上游风控吊销账号，不建议开启）"
+                        else "已关闭（默认）：模型列表不出现 WorkBuddy 模型；签到、任务与额度查询照常可用。国内版对话目前会被上游风控吊销账号，暂不开放",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = chatOn,
+                    onCheckedChange = { on ->
+                        onUpdate(
+                            settings.copy(
+                                options = settings.options + (OPTION_CHAT_ENABLED to if (on) "1" else "0"),
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
 
     @Composable
     override fun Icon(modifier: Modifier) {

@@ -12,6 +12,7 @@ import dev.aigw.core.provider.marvis.MarvisProvider
 import dev.aigw.core.provider.autoclaw.AutoClawProvider
 import dev.aigw.core.provider.qoder.QoderProvider
 import dev.aigw.core.provider.raccoon.RaccoonProvider
+import dev.aigw.core.provider.trae.TraeAgentTaskKey
 import dev.aigw.core.provider.trae.TraeConstants
 import dev.aigw.core.provider.trae.TraeProvider
 import dev.aigw.core.provider.trae.TraeVersion
@@ -40,6 +41,12 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
             },
             hooks = engine.hooks,
             nowMillis = { engine.now() },
+            // create_agent_task 的 AES-256-GCM 根密钥（官方桌面客户端固定协议常量）
+            agentTaskKey = { TraeAgentTaskKey.rootKey },
+            // 对话开关（默认开）：设置里 option "chatEnabled" = "0" 才关
+            chatEnabledProvider = {
+                engine.providerSettings(TraeProvider.ID).option("chatEnabled", "1") != "0"
+            },
         ),
     )
 
@@ -61,6 +68,11 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
             nowMillis = { engine.now() },
             // 接上 hooks：刷新失败从前静默无日志，排查「登录失效」时看不到任何原因
             hooks = engine.hooks,
+            // 对话开关（默认关）：设置里 option "chatEnabled" = "1" 才算开。
+            // 国内版对话目前一对话就被 401 吊销，先默认关；签到/任务/额度照常。
+            chatEnabledProvider = {
+                engine.providerSettings(CodeBuddyProvider.ID).option("chatEnabled", "0") == "1"
+            },
         ),
     )
 

@@ -20,6 +20,11 @@ enum class TraeRegion(
     val ugHost: String,
     val oauthHost: String,
     val consoleHost: String,
+    /**
+     * `get_resource_upload_url` / `commit_resource_upload_result`（create_agent_task 的图片上传）用的 host。
+     * 国内版是 api5-normal.mchost.guru（magpie 的 trae-cn 插件站点定义）；国际版未测到，留空表示不可上传。
+     */
+    val billingHost: String = "",
 ) {
     CN(
         id = "cn",
@@ -28,6 +33,7 @@ enum class TraeRegion(
         ugHost = "https://api.trae.cn",
         oauthHost = "https://api.trae.com.cn",
         consoleHost = "https://www.trae.cn",
+        billingHost = "https://api5-normal.mchost.guru",
     ),
     INTL(
         id = "global",
@@ -41,20 +47,6 @@ enum class TraeRegion(
         consoleHost = "https://www.trae.ai",
     ),
     ;
-
-    /**
-     * agent 集群的候选列表（按优先级）。
-     *
-     * 国际版账号可能被分到不同区域的集群（实测同一账号在 sg / us 上都可用，
-     * 而 cn 会 401）。上游按账号注册地路由，配置变了或跨区迁移后就可能出现
-     * 「token 换得通、但打 cn 集群一直 1001」的情况 —— 那时自动换下一个集群即可。
-     */
-    val agentHostCandidates: List<String>
-        get() = if (this == INTL) {
-            listOf(agentHost, "https://trae-api-us.mchost.guru")
-        } else {
-            listOf(agentHost)
-        }
 
     /** 额度/支付接口的版本段：国内 v2，国际 v1。 */
     val payVersion: String get() = if (this == INTL) "v1" else "v2"
@@ -96,6 +88,15 @@ object TraeConstants {
 
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
+
+    /**
+     * create_agent_task 的图片上传三步（magpie agentv3.mjs 的 uploadImage）：
+     * ① POST get_resource_upload_url 拿 store_uri + upload_hosts + session_key
+     * ② PUT {host}/{store_uri} 上传二进制（Authorization: store.auth，Content-CRC32）
+     * ③ POST commit_resource_upload_result 落库，返回可用的 image_id
+     */
+    const val EP_UPLOAD_URL = "/api/ide/v1/get_resource_upload_url"
+    const val EP_UPLOAD_DONE = "/api/ide/v1/commit_resource_upload_result"
     const val EP_EXCHANGE = "/cloudide/api/v3/trae/oauth/ExchangeToken"
     const val EP_USER_INFO = "/cloudide/api/v3/trae/GetUserInfo"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"

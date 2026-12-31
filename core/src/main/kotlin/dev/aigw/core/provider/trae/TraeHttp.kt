@@ -29,6 +29,22 @@ internal object TraeHttp {
     /** 读取响应体（非 2xx 时自动落到 errorStream）。 */
     fun readBody(conn: HttpURLConnection, limit: Int = MAX_BODY_BYTES): String =
         HttpSupport.readBody(conn, limit)
+
+    /** PUT 原始字节（图片上传用；只有 HttpSupport 的字符写入会毁掉二进制）。 */
+    fun putBytes(
+        url: String,
+        bytes: ByteArray,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        applyHeaders: (HttpURLConnection) -> Unit,
+    ): HttpURLConnection = HttpSupport.openBytes(
+        url = url,
+        method = "PUT",
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        bytes = bytes,
+        applyHeaders = applyHeaders,
+    )
 }
 
 /** 把毫秒级时间戳归一化为 Unix 秒：1.7e12 量级判定为毫秒。 */
