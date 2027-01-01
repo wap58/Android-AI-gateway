@@ -404,6 +404,34 @@ class GatewayEngine(
      */
     private val riskPause = dev.aigw.core.failover.RiskPauseTracker(store, nowMillis)
 
+
+    /**
+     * 会话粘性（2027-01-01）：`providerId|model` → 上一次**成功**用过的账号 uid。
+     *
+     * 为什么需要：选号原本按「priority 高 → 余额高」挑，三个 Marvis 号余额只差几千，
+     * 每次额度刷新排名就翻转，于是一个对话里来回换 3 个号——
+     * 打散 prompt 缓存、上游看像轮号，还可能触发账号级风控。
+     * 现在的语义是：**同 (供应商, 模型) 继续用上次成功的那个号；只有在它被排除、
+     * 冷却中、停用或在途已满时才换下一个**。
+     */
+    private val stickyAccounts = ConcurrentHashMap<String, String>()
+
+    /** 记一次成功：把该 (供应商, 模型) 的粘性号更新为 [uid]。 */
+    fun noteAccountSuccess(providerId: String, model: String, uid: String) {
+        if (providerId.isEmpty() || model.isEmpty() || uid.isEmpty()) return
+        stickyAccounts["$providerId|$model"] = uid
+    }
+
+    /** 该 (供应商, 模型) 当前粘着的账号 uid；没有则 null。 */
+    fun stickyAccountOf(providerId: String, model: String): String? =
+        stickyAccounts["$providerId|$model"]
+
+    /** 清掉某个 (供应商, 模型) 的粘性（或整个供应商 [model] 传空串）。 */
+    fun clearStickyAccount(providerId: String, model: String = "") {
+        if (model.isEmpty()) stickyAccounts.keys.removeIf { it.startsWith("$providerId|") }
+        else stickyAccounts.remove("$providerId|$model")
+    }
+
     /** 上游请求并发闸门：配置随 failoverSettings 动态生效。 */
     val concurrencyGate = dev.aigw.core.failover.ConcurrencyGate { failoverSettings.concurrency }
 
@@ -2647,6 +2675,8 @@ class GatewayEngine(
         exclude: Set<String> = emptySet(),
         region: String? = null,
         ignoreInFlight: Boolean = false,
+        /** 会话粘性：优先继续用这个 uid；它不可用时才退回常规选号。 */
+        preferUid: String? = null,
     ): ProviderAccount? {
         // 传在途数：选号时就把已满载的账号排除掉。否则会出现「选了个满载号 → 取许可失败 → 换号重试」
         // 的空转，多账号场景下表现为本该并行却在串行。
@@ -2656,6 +2686,18 @@ class GatewayEngine(
         // 账号级风控（Marvis 4100404，一码一号）：暂停中的号跳过，让别的号顶上（不连坐）
         val cooled: (String) -> Boolean = { uid ->
             accountCooldown.isCooling(providerId, uid) || riskPause.isPaused("$providerId/$uid")
+        }
+        // ★ 会话粘性：上次成功的号还健康、没被排除、没在冷却、在途没满 → 继续用它。
+        //   注释见 [stickyAccounts]。
+        if (preferUid != null && preferUid !in exclude) {
+            val acct = pool.accounts(providerId).firstOrNull { it.uid == preferUid }
+            if (acct != null && !cooled(acct.uid) && inFlight(acct.uid) < maxPer) {
+                val status = pool.status(providerId, acct.uid)
+                val regionAware = registry.get(providerId) as? dev.aigw.core.provider.RegionAwareSupport
+                // regionAware 为 null（该供应商不按区域分号）时不该卡 region 约束
+                val regionOk = region == null || regionAware == null || regionAware.regionOf(acct) == region
+                if ((status == null || status.usable) && regionOk) return acct
+            }
         }
         if (ignoreInFlight) {
             // 兜底选号：在可用/未冷却/未排除的号里挑**在途最少**的那个（并列再按积分/优先级），

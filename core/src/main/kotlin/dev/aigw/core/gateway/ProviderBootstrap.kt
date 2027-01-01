@@ -127,7 +127,9 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
             // 发送前把 system 折成首条 user（2026-12-28 起上游拒绝任何非空 system）—— 默认开
             systemToUserProvider = { engine.providerSettings(MarvisConstants.ID).option("systemToUser", "1") != "0" },
             // 403 兜底：改用官方 system 模板（会覆盖调用方人格，默认关）
-            officialSystemProvider = { engine.providerSettings(MarvisConstants.ID).option("officialSystem", "0") == "1" },
+            officialSystemProvider = { engine.providerSettings(MarvisConstants.ID).option("officialSystem", "1") != "0" },
+            // 403 工具被拒时的文本桥接（2027-01-01 起「带任何 tools 都 403」）—— 默认开
+            toolsBridgeProvider = { engine.providerSettings(MarvisConstants.ID).option("toolsBridge", "1") != "0" },
             // 一码一号查重：同一枚官方 qimei36 已被别的账号占用就拒绝保存。
             otherQimeiOwners = { qimei36, uid ->
                 engine.pool.accounts(MarvisConstants.ID).count { other ->

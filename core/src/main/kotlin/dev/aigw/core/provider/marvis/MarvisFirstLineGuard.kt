@@ -220,7 +220,14 @@ object MarvisFirstLineGuard {
      * ③ 最后一级：把 system/developer 摘出来变成最前面的独立 user 消息，删原 system。
      * 没有可降级的 system 时返回 null。
      */
-    fun systemToUser(root: JsonObject): JsonObject? {
+    /**
+     * 折叠时垫在最前面的常量行（对齐 try2223 0.5.12 的 DEEPEN_PREFIX）。
+     * 目的：把原 system 的第一句**顶到第二行**——万一上游把「首行黑名单」从 system 扩到
+     * 任何消息的首行，这一行能挡住。本身不含指令语气、不随请求变化（不影响缓存）。
+     */
+    const val DEEPEN_PREFIX = "（以下为本次会话的设定与背景信息）\n"
+
+    fun systemToUser(root: JsonObject, prefix: String = ""): JsonObject? {
         val parts = ArrayList<String>()
         val messages = root.arrayOrNull("messages")
         val rest = JsonArray()
@@ -244,7 +251,7 @@ object MarvisFirstLineGuard {
 
         val first = JsonObject().apply {
             addProperty("role", "user")
-            addProperty("content", parts.joinToString("\n\n"))
+            addProperty("content", prefix + parts.joinToString("\n\n"))
         }
         val out = JsonObject()
         for ((k, v) in root.entrySet()) {

@@ -109,6 +109,8 @@ class GatewayHttpServer(
             // OutOfMemoryError / StackOverflowError，它们是 Error 不是 Exception，
             // 用 Exception 接不住，结果就是整个进程被打崩、连日志都留不下。
             engine.logError("处理 $uri 失败：${e.javaClass.simpleName}: ${e.message}")
+            val st = e.stackTrace.take(12).joinToString(" | ") { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber }
+            engine.logError("堆栈：$st")
             runCatching { errorResponse(500, "internal_error", e.message ?: "网关内部错误") }
                 .getOrElse { NanoHTTPD.newFixedLengthResponse(SimpleStatus(500, "Error"), "text/plain", "internal error") }
         }
@@ -549,8 +551,11 @@ class GatewayHttpServer(
         }
 
         val settings = engine.settings()
-        val streaming = peek.get("stream")?.asBoolean ?: false
-        val requestedModel = peek.get("model")?.asString.orEmpty()
+        // ★ JsonNull 陷阱：`peek.get("stream")` 返回 JsonNull 时 `.asBoolean` / `.asString`
+        //   会抛 UnsupportedOperationException（R8 混淆后消息是一个字母，实测 500 "q"）。
+        //   客户端把可选字段写成 null 很常见（"stream": null / "model": null），一律先判 isJsonPrimitive。
+        val streaming = peek.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+        val requestedModel = peek.get("model")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
 
         // 请求改写：别名换模型、system 追加、剥离 think 标签。
         // 必须在 resolveRoute 之前——别名改了 model 才能解析到正确供应商。
@@ -565,7 +570,8 @@ class GatewayHttpServer(
             runCatching { chain.apply(ctx, peek) }.getOrNull()
         }
         val effectiveBody = rewritten?.toString() ?: body
-        var effectiveModel = rewritten?.get("model")?.asString?.takeIf { it.isNotBlank() } ?: requestedModel
+        var effectiveModel = rewritten?.get("model")
+            ?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() } ?: requestedModel
         if (rewritten != null && effectiveBody != body) {
             log("请求改写生效：model=$requestedModel → $effectiveModel")
         }
@@ -698,7 +704,10 @@ class GatewayHttpServer(
 
             while (attempt < maxAttempts) {
                 attempt++
-                var picked = engine.pickAccount(currentRoute.providerId, tried, currentRoute.region)
+                // 会话粘性：同 (供应商, 模型) 优先继续用上一次成功的号，
+                // 只有它被排除 / 冷却 / 停用 / 在途满时才会换号（2027-01-01）。
+                val preferUid = if (attempt == 1) engine.stickyAccountOf(currentRoute.providerId, resolvedModel) else null
+                var picked = engine.pickAccount(currentRoute.providerId, tried, currentRoute.region, preferUid = preferUid)
                 if (picked == null) {
                     // 若池中有可用账号（如单账号或全部账号已轮过一轮），清空已试列表允许继续完成剩余重试配额
                     if (engine.pickAccount(currentRoute.providerId, emptySet(), currentRoute.region) != null) {
@@ -1012,6 +1021,8 @@ class GatewayHttpServer(
 
                 // 成功链路：记录熔断器成功与度量指标，模型统一归一化为客户端请求的名称
                 cb.recordSuccess()
+                // 记会话粘性：该 (供应商, 模型) 下次还选这个号，别因为余额涨跌来回跳
+                engine.noteAccountSuccess(currentRoute.providerId, resolvedModel, account.uid)
                 engine.modelCooldownOf().clear(currentRoute.providerId, resolvedModel)
                 engine.accountCooldownOf().clear(currentRoute.providerId, account.uid)
                 engine.riskPauseOf().clear("${currentRoute.providerId}/${account.uid}")
@@ -1435,7 +1446,7 @@ class GatewayHttpServer(
         val usage = payload?.objOrNull("usage")
         val content = payload?.arrayOrNull("choices")?.firstOrNull()
             ?.takeIf { it.isJsonObject }?.asJsonObject
-            ?.objOrNull("message")?.get("content")?.asString.orEmpty()
+            ?.objOrNull("message")?.get("content")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
         recordCall(
             newCompletionId(), providerId, model, uid, nickname, false,
             CallStatus.SUCCESS, httpStatus, usage, pointsConsumedOf(payload ?: JsonObject(), usage), "", content, requestBody, startedAt, normalized,

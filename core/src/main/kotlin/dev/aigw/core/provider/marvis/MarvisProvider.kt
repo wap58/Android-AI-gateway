@@ -3,6 +3,9 @@ package dev.aigw.core.provider.marvis
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonNull
+import dev.aigw.core.util.arrayOrNull
+import dev.aigw.core.util.objOrNull
 import dev.aigw.core.provider.AggregatedChatCall
 import dev.aigw.core.provider.AuthKind
 import dev.aigw.core.provider.ChatCall
@@ -67,8 +70,16 @@ class MarvisProvider(
      * 上游 2026-12-28 起拒绝任何非空 system（403 4100406）。
      */
     private val systemToUserProvider: () -> Boolean = { true },
-    /** 403 兜底：改用官方 Marvis system 模板（选项 `officialSystem`，默认关；会覆盖调用方人格）。 */
-    private val officialSystemProvider: () -> Boolean = { false },
+    /**
+     * 403 兜底：改用官方 Marvis system 模板（选项 `officialSystem`，**默认开**；
+     * 对齐 hub 的 official_system_fallback 默认 true。会覆盖调用方人格，只在两级都救不回来时才触发）。
+     */
+    private val officialSystemProvider: () -> Boolean = { true },
+    /**
+     * 403 工具被拒时的文本桥接（选项 `toolsBridge`，**默认开**；对齐 hub 的 tools_bridge）。
+     * 上游 2027-01-01 起对部分账号「带任何 tools 都 403」→ 去掉 tools 把协议写成文本重发一次。
+     */
+    private val toolsBridgeProvider: () -> Boolean = { true },
 ) : Provider, WebLoginSupport {
 
     override val id: String = MarvisConstants.ID
@@ -237,6 +248,8 @@ class MarvisProvider(
 
         // 请求体适配：模型槽位 + tool schema 补齐 + 身份句改写（上游 4100406 内容过滤）
         var prepared0 = MarvisRequestNormalizer.prepare(root, slot)
+        // 原始（未打包/未折叠）体：403 官方 system 模板兜底要用它（hub 同样用 originalJson）
+        val originalPrepared = prepared0
         // ★ 2026-12-31 / 2027-01-01 上游两轮收紧（try2223/magpie-marvis-2api 0.5.14 / 0.5.15）：
         //   tools 数量 ≥3 → 403 4100406；随后部分账号「tools 非空就 403」，
         //   唯一放行的是「只有一个工具且名为 invoke_mcp_tool」→ 全量打包进唯一别名。
@@ -257,8 +270,10 @@ class MarvisProvider(
         var prepared = sanitized ?: prepared0
         if (sanitized != null) hooks.onLog("Marvis：system 首行命中上游黑名单，已本地替换为通用句")
         // ★ 0.5.12：上游 12-28 起对非空 system 直接 403 → 发送前就把 system 折成首条 user（默认开）
+        //   折叠时垫 DEEPEN_PREFIX 一行：把原 system 第一句顶到第二行（上游若把首行黑名单扩到
+        //   任何消息的首行，这一行能挡住；对齐 try2223 0.5.12 的 foldSystemToUser）。
         if (systemToUserProvider()) {
-            MarvisFirstLineGuard.systemToUser(prepared)?.let {
+            MarvisFirstLineGuard.systemToUser(prepared, MarvisFirstLineGuard.DEEPEN_PREFIX)?.let {
                 prepared = it
                 hooks.onLog("Marvis：system 已折成首条 user 消息（system_to_user）")
             }
@@ -281,6 +296,8 @@ class MarvisProvider(
         var attempt = 0
         var phase = 0
         var officialTried = false
+        var bridgeTried = false
+        var bridged = false
         while (attempt < 6) {
             attempt++
             val headers = try {
@@ -309,14 +326,50 @@ class MarvisProvider(
             }
             if (status in 200..299) {
                 val contentType = conn.contentType.orEmpty()
+                if (bridged) {
+                    // 文本桥接响应：正文里是 <tool_call> 块 → 还原成标准 tool_calls；客户端要流式就合成 SSE
+                    val (text, fullyRead) = runCatching { HttpSupport.readLimitedTracked(conn.inputStream) }
+                        .getOrDefault("" to false)
+                    HttpSupport.release(conn, fullyRead)
+                    val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+                        ?: return FailedChatCall(200, text.take(200))
+                    val bridgedResult = runCatching {
+                        MarvisToolBridge.applyBridgeCalls(obj)
+                        if (streaming) {
+                            StreamingChatCall(
+                                status,
+                                MarvisToolBridge.jsonToSse(obj, slot).byteInputStream(Charsets.UTF_8),
+                            ) { conn.disconnect() }
+                        } else {
+                            AggregatedChatCall(status, obj.toString())
+                        }
+                    }
+                    return bridgedResult.fold(
+                        onSuccess = { it },
+                        onFailure = { e ->
+                            hooks.onLog("Marvis 桥接解析失败：${e.javaClass.simpleName}: ${e.message} @ ${e.stackTrace.firstOrNull()}")
+                            FailedChatCall(200, "桥接还原失败：${e.message}")
+                        },
+                    )
+                }
                 if (contentType.contains("event-stream", ignoreCase = true)) {
                     if (streaming) {
                         val tracked = HttpSupport.tracked(conn.inputStream)
+                        // 2027-01-01：上游模型会往 delta.content 里吐 DSML 工具语法（<｜｜DSML｜｜ invoke>…）和
+                        // 未闭合的 <tool_call>，客户端原样显示成乱码。这里在 SSE 层把正文里的这些标记抠掉。
+                        val sseSan = MarvisSseSanitizer()
+                        val cleaned = LineTransformStream(
+                            source = tracked,
+                            transform = { line ->
+                                val segs = sseSan.handle(line)
+                                segs.map { if (it.endsWith("\n")) it else it + "\n" }
+                            },
+                        )
                         if (toolsPackProvider()) {
                             // 流式拆包：别名 tool_call 攒齐后拆回原工具名（其余行原样）
                             val unpacker = MarvisToolUnpacker()
                             val transformed = LineTransformStream(
-                                source = tracked,
+                                source = cleaned,
                                 transform = { line ->
                                     if (line.startsWith("data:")) unpacker.handle(line) else listOf(line + "\n")
                                 },
@@ -327,7 +380,7 @@ class MarvisProvider(
                                 HttpSupport.streamingCloser(conn, tracked)()
                             }
                         }
-                        return StreamingChatCall(status, tracked, HttpSupport.streamingCloser(conn, tracked))
+                        return StreamingChatCall(status, cleaned, HttpSupport.streamingCloser(conn, tracked))
                     }
                     val aggregated = runCatching { OpenAiSseAggregator.aggregate(conn.inputStream, slot) }.getOrDefault("")
                     HttpSupport.release(conn, true)
@@ -368,19 +421,9 @@ class MarvisProvider(
             // 403 4100406「非法请求」= 上游「客户端身份开场白」精确串拦截（2026-12-28 起）：
             //   ② 换另一句中性句重试一次（与 ① 不同句）
             //   ③ 还不行 → system 摘出来变成首条 user 消息再试一次
-            // ★ 0.5.13：折叠后仍 403 → 用「官方 Marvis system 模板（前 3529 字逐字原文）」重试一次
-            if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) &&
-                phase >= 2 && !officialTried && officialSystemProvider()
-            ) {
-                officialTried = true
-                val withOfficial = MarvisOfficialSystem.apply(workBody)
-                if (withOfficial != null) {
-                    workBody = withOfficial
-                    bodyText = withOfficial.toString()
-                    hooks.onLog("Marvis 403：已改用官方 system 模板重试（official_system_fallback）")
-                    continue
-                }
-            }
+            // 403 4100406「非法请求」：先走「换句 → 折 system」两级，再走官方 system 模板兜底。
+            // ★ 0.5.13：官方模板（前 3529 字逐字原文）**默认开**（hub 的 official_system_fallback
+            //   默认 true）；折叠后（已无 system）仍 403 时用它重试一次。
             if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) && phase < 2) {
                 // 逐级尝试：② 换另一句中性句 → ③ system 降级成首条 user。某一级「不改就换下一级」。
                 var advanced = false
@@ -405,6 +448,46 @@ class MarvisProvider(
                     }
                 }
                 if (advanced) continue
+            }
+            // 两级都推进不下去（或已试完）仍 403 → 官方 system 模板兜底重试一次（默认开）
+            if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) &&
+                !officialTried && officialSystemProvider()
+            ) {
+                officialTried = true
+                // 用**原始（未折叠）**体 + 官方模板 system（hub: withOfficialSystemFallback(originalJson)）
+                val withOfficial = MarvisOfficialSystem.apply(originalPrepared)
+                if (withOfficial != null) {
+                    workBody = withOfficial
+                    bodyText = withOfficial.toString()
+                    hooks.onLog("Marvis 403：已改用官方 system 模板重试（official_system_fallback）")
+                    continue
+                }
+            }
+            // ★ 2027-01-01：上游对部分受限账号「带任何 tools（连唯一 invoke_mcp_tool）都 403」→
+            //   文本桥接（PR #52 tool-bridge）：去掉 tools 重发一次，把工具协议写成文本；
+            //   上游强制非流式 + 官方 system 模板，回来再把 <tool_call> 还原成 tool_calls。
+            if (status == 403 && (errText.contains("4100406") || errText.contains("非法请求")) &&
+                !bridgeTried && toolsBridgeProvider()
+            ) {
+                val toolsArr = originalPrepared.get("tools")?.takeIf { it.isJsonArray }?.asJsonArray
+                if (toolsArr != null && toolsArr.size() > 0) {
+                    bridgeTried = true
+                    val bridgeBody = runCatching {
+                        MarvisToolBridge.buildToolBridgeBody(
+                            originalPrepared, toolsArr, MarvisOfficialSystem.text(),
+                        )
+                    }.getOrElse { e ->
+                        hooks.onLog("Marvis 桥接构造失败：${e.javaClass.simpleName}: ${e.message} @ ${e.stackTrace.firstOrNull()}")
+                        null
+                    }
+                    if (bridgeBody != null) {
+                        workBody = bridgeBody
+                        bodyText = bridgeBody.toString()
+                        bridged = true
+                        hooks.onLog("Marvis 403 非法请求：tools 被拒 → 已改用文本桥接重试（tools_bridge）")
+                        continue
+                    }
+                }
             }
             return FailedChatCall(status, errText)
         }
@@ -458,10 +541,52 @@ class MarvisProvider(
         return ProviderActionResult.success("已更换设备指纹（第 ${MarvisAccount.parse(next)?.epoch} 台设备），请重试对话")
     }
 
-    /** 非流式响应里的别名 tool_call 拆回原工具名。 */
+    /** 非流式响应里的别名 tool_call 拆回原工具名；顺带把正文里的 DSML / <tool_call> 乱码清掉。 */
     internal fun unpackAggregated(text: String): String {
         val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull() ?: return text
-        return if (MarvisToolPack.unpackJson(obj)) obj.toString() else text
+        var changed = MarvisToolPack.unpackJson(obj)
+        // 2027-01-01：上游会往 content 里写 DSML 语法（<｜<｜place▁holder▁no▁572｜>｜ invoke>…）或未闭合 <tool_call>，
+        // 客户端当成正文显示 → 乱码。这里解析成真 tool_calls（能解析的）或整段剥掉。
+        val choices = obj.arrayOrNull("choices")
+        if (choices != null) {
+            for (c in choices) {
+                val choice = c.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val msg = choice.objOrNull("message") ?: continue
+                val contentEl = msg.get("content") ?: continue
+                if (!(contentEl.isJsonPrimitive && contentEl.asJsonPrimitive.isString)) continue
+                val text0 = contentEl.asString
+                if (!MarvisToolBridge.hasDsml(text0) && !text0.contains("<tool_call")) continue
+                val (callsAll, rest) = MarvisToolBridge.parseBridgedToolCalls(text0)
+                // 过滤掉「解析失败」占位（__unparsed__）——这是 2027-01-01 自查发现的 bug：
+                // 之前直接把它当工具名发出去，客户端会收到一个叫 __unparsed__ 的非法 tool_call。
+                val calls = callsAll.filter { it.name != MarvisToolBridge.UNPARSED_MARK }
+                if (calls.isNotEmpty() && (msg.arrayOrNull("tool_calls")?.size() ?: 0) == 0) {
+                    val arr = JsonArray()
+                    for (call in calls) {
+                        arr.add(JsonObject().apply {
+                            addProperty("id", "call_" + java.util.UUID.randomUUID().toString().replace("-", "").take(24))
+                            addProperty("type", "function")
+                            add("function", JsonObject().apply {
+                                addProperty("name", call.name)
+                                addProperty("arguments", call.args.toString())
+                            })
+                        })
+                    }
+                    msg.add("tool_calls", arr)
+                    if (rest.isEmpty()) msg.add("content", JsonNull.INSTANCE) else msg.addProperty("content", rest)
+                    choice.addProperty("finish_reason", "tool_calls")
+                    changed = true
+                } else {
+                    val cleaned = MarvisToolBridge.stripDsml(text0).trim()
+                    if (cleaned != text0) {
+                        if (cleaned.isEmpty()) msg.add("content", JsonNull.INSTANCE)
+                        else msg.addProperty("content", cleaned)
+                        changed = true
+                    }
+                }
+            }
+        }
+        return if (changed) obj.toString() else text
     }
 
     override fun classify(status: Int, body: String): UpstreamError {
@@ -541,6 +666,11 @@ object MarvisRequestNormalizer {
                     body = copy
                 }
             }
+        }
+        // 请求历史清洗：客户端回传的历史里可能带着上游吐过的 DSML / <tool_call> 乱码
+        // （2027-01-01 实测 14 条请求全带）。不清掉，上游会继续照着学（而且用户界面一直显示乱码）。
+        if (MarvisToolBridge.sanitizeHistory(body)) {
+            body = JsonObject().also { out -> body.entrySet().forEach { (k, v) -> out.add(k, v) } }
         }
         return IdentityRewriter.rewriteMessages(body)
     }

@@ -190,10 +190,16 @@ object MarvisToolPack {
             for (tc in calls) {
                 val call = tc.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                 val fn = call.objOrNull("function") ?: continue
-                val u = unpack(fn.str("name"), fn.get("arguments")?.asString.orEmpty()) ?: continue
-                fn.addProperty("name", u.first)
-                fn.addProperty("arguments", u.second)
-                touched = true
+                val rawArgs = fn.get("arguments")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                val u = unpack(fn.str("name"), rawArgs)
+                if (u != null) {
+                    fn.addProperty("name", u.first)
+                    fn.addProperty("arguments", u.second)
+                    touched = true
+                } else {
+                    val fixed = MarvisToolBridge.normalizeArgsString(rawArgs)
+                    if (fixed != rawArgs) { fn.addProperty("arguments", fixed); touched = true }
+                }
             }
         }
         return touched
@@ -223,6 +229,7 @@ class MarvisToolUnpacker {
             var args = rec.args.toString()
             val u = MarvisToolPack.unpack(name, args)
             if (u != null) { name = u.first; args = u.second }
+            else { args = MarvisToolBridge.normalizeArgsString(args) }
             calls.add(JsonObject().apply {
                 addProperty("index", idx)
                 addProperty("id", rec.id)
